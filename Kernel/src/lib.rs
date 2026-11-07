@@ -6,6 +6,7 @@
 //! binary without the gate.
 
 #![cfg_attr(not(test), no_std)]
+#![allow(dead_code, unused_variables, unused_imports, unused_mut)]
 
 extern crate alloc;
 

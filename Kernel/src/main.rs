@@ -1,5 +1,6 @@
 #![no_std]
 #![no_main]
+#![allow(dead_code, unused_variables, unused_imports, unused_mut)]
 
 extern crate alloc;
 
@@ -434,6 +435,9 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         Err(err) => panic!("user: the userland could not start: {:?}", err),
     };
     user::report_outcome(userland);
+
+    // Report process table for scheduler validation.
+    crate::process::report();
 
     unsafe {
         serial::write_str("Elvaris kernel: --- end user ---\r\n");

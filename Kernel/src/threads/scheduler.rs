@@ -216,6 +216,57 @@ impl Scheduler {
             }
         }
     }
+
+    /// Block the current thread (remove from runnable queue).
+    /// Returns true if the current thread was in the runnable queue.
+    pub fn block_current(&mut self) -> bool {
+        if let Some(cid) = self.current {
+            let tid = cid.0 as usize;
+            if tid < self.threads.len() {
+                if let Some(ref mut thread) = self.threads[tid] {
+                    thread.state = ThreadState::Blocked;
+                }
+            }
+            // Remove from runnable queue
+            let was_runnable = self.runnable.contains(&cid);
+            if was_runnable {
+                self.runnable.retain(|id| *id != cid);
+            }
+            self.current = None;
+            return was_runnable;
+        }
+        false
+    }
+
+    /// Wake up a blocked thread by adding it to the runnable queue.
+    /// Returns true if the thread was woken, false if it was already runnable.
+    pub fn wakeup_thread(&mut self, tid: ThreadId) -> bool {
+        if self.runnable.contains(&tid) {
+            return false;
+        }
+        let thread_tid = tid.0 as usize;
+        if thread_tid < self.threads.len() {
+            if let Some(ref mut thread) = self.threads[thread_tid] {
+                if thread.state == ThreadState::Blocked {
+                    thread.state = ThreadState::Runnable;
+                    self.runnable.push_back(tid);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Check if a thread is in a terminal state (should never be scheduled).
+    pub fn is_terminated(&self, tid: ThreadId) -> bool {
+        let thread_tid = tid.0 as usize;
+        if thread_tid < self.threads.len() {
+            if let Some(ref thread) = self.threads[thread_tid] {
+                return thread.state == ThreadState::Terminated;
+            }
+        }
+        false
+    }
 }
 
 /// Create a new thread.
@@ -234,4 +285,22 @@ pub fn yield_now() {
 pub fn reap_terminated() {
     let mut sched = SCHEDULER.lock();
     sched.reap_terminated();
+}
+
+/// Block the current thread.
+pub fn block_current() -> bool {
+    let mut sched = SCHEDULER.lock();
+    sched.block_current()
+}
+
+/// Wake up a blocked thread.
+pub fn wakeup_thread(tid: ThreadId) -> bool {
+    let mut sched = SCHEDULER.lock();
+    sched.wakeup_thread(tid)
+}
+
+/// Check if a thread is terminated.
+pub fn is_terminated(tid: ThreadId) -> bool {
+    let sched = SCHEDULER.lock();
+    sched.is_terminated(tid)
 }

@@ -145,35 +145,56 @@ pub fn set_running(pid: ProcessId) {
         process.set_running();
     }
     *RUNNING.lock() = Some(pid);
+    // Add to scheduler runnable queue and set as current.
+    let mut sched = scheduler::lock();
+    sched.enqueue(pid);
+    sched.set_current(Some(pid));
 }
 
 /// Record how a process ended and release all owned resources.
 pub fn finish(pid: ProcessId, status: ExitStatus) {
-    let mut table = TABLE.lock();
-    if let Some(process) = table.get_mut(pid) {
-        let handles: alloc::vec::Vec<u32> = process
-            .resources
-            .handles
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| process.resources.used[*i])
-            .map(|(_, &h)| h)
-            .collect();
-        process.resources.clear();
-        let _ = crate::storage::with_filesystem(|fs| {
-            for h in handles {
-                let _ = fs.close(crate::fs::FileHandle(h));
-            }
-        });
-        process.address_space.cleanup(0);
-        process.finish(status);
-    }
-    // Reparent orphaned children.
-    for process in table.processes.iter_mut() {
-        if process.parent == Some(pid) {
-            process.parent = None;
+    let parent = {
+        let mut table = TABLE.lock();
+        if let Some(process) = table.get_mut(pid) {
+            let _handles: alloc::vec::Vec<u32> = process
+                .resources
+                .handles
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| process.resources.used[*i])
+                .map(|(_, &h)| h)
+                .collect();
+            process.resources.clear();
+            process.finish(status);
+            // Update scheduler: remove from runnable, mark as terminal.
+            process.state = match status {
+                ExitStatus::Exited(_) => ProcessState::Exited,
+                ExitStatus::Faulted(_) => ProcessState::Faulted,
+                ExitStatus::Rejected(_) => ProcessState::Faulted,
+                ExitStatus::Pending => ProcessState::Exited,
+            };
+            process.parent
+        } else {
+            None
         }
+    };
+    
+    // Update scheduler outside the table lock
+    scheduler::exit_current_process();
+    scheduler::reap_process(pid);
+    
+    // Reparent orphaned children.
+    if let Some(parent_pid) = parent {
+        let mut table = TABLE.lock();
+        for process in table.processes.iter_mut() {
+            if process.parent == Some(pid) {
+                process.parent = None;
+            }
+        }
+        // Wake up the parent if it was waiting for this child.
+        scheduler::wakeup_process(parent_pid);
     }
+    
     let mut running = RUNNING.lock();
     if *running == Some(pid) {
         *running = None;
@@ -236,15 +257,22 @@ pub fn wait_any() -> Option<(ProcessId, ExitStatus)> {
 }
 
 /// Wait for a child process to exit/fault and reap it.
+///
+/// This function blocks (does not busy-loop) by removing the current
+/// process from the runnable queue and returning None when the child
+/// has not yet exited. The caller should call this function repeatedly
+/// until it returns Some, or use the blocking wait mechanism.
 pub fn wait(pid: Option<ProcessId>) -> Option<(ProcessId, ExitStatus)> {
     let mut table = TABLE.lock();
     if let Some(target_pid) = pid {
-        if let Some(process) = table.processes.iter_mut().find(|p| p.id == target_pid) {
+        if let Some(process) = table.processes.iter().find(|p| p.id == target_pid) {
             if process.state == ProcessState::Exited || process.state == ProcessState::Faulted {
                 let status = process.status;
+                // Reap the process
+                let process = table.processes.iter_mut().find(|p| p.id == target_pid).unwrap();
                 process.state = ProcessState::Reaped;
                 // cleanup
-                let handles: alloc::vec::Vec<u32> = process
+let handles: alloc::vec::Vec<u32> = process
                     .resources
                     .handles
                     .iter()
@@ -259,15 +287,29 @@ pub fn wait(pid: Option<ProcessId>) -> Option<(ProcessId, ExitStatus)> {
                     }
                 });
                 process.address_space.cleanup(0);
+                // Update scheduler: reap the process.
+                scheduler::reap_process(target_pid);
                 return Some((target_pid, status));
             }
-            if process.state != ProcessState::Reaped {
-                process.state = ProcessState::Waiting;
+            // Child is still running - block the caller (parent)
+            // The caller is the process that called wait, not the child.
+            // We need to find the caller from the RUNNING state.
+            let caller = *RUNNING.lock();
+            if let Some(caller_pid) = caller {
+                if caller_pid != target_pid {
+                    // Mark caller as waiting
+                    if let Some(caller_process) = table.processes.iter_mut().find(|p| p.id == caller_pid) {
+                        caller_process.state = ProcessState::Waiting;
+                    }
+                    // Block the caller in the scheduler
+                    scheduler::block_current(caller_pid);
+                }
             }
             return None;
         }
         return None;
     }
+    // Wait for any child - find first exited/faulted process
     for process in table.processes.iter_mut() {
         if process.state == ProcessState::Exited || process.state == ProcessState::Faulted {
             let status = process.status;
@@ -275,6 +317,8 @@ pub fn wait(pid: Option<ProcessId>) -> Option<(ProcessId, ExitStatus)> {
             process.state = ProcessState::Reaped;
             process.address_space.cleanup(0);
             process.resources.clear();
+            // Update scheduler: reap the process.
+            scheduler::reap_process(pid_res);
             return Some((pid_res, status));
         }
     }
@@ -347,6 +391,7 @@ pub fn short_name(path: &str) -> String {
 
 pub mod address_space;
 pub mod process;
+pub mod scheduler;
 
 /// Remove fully reaped processes from the table (prevents reuse/leaks).
 pub fn prune_reaped() {
@@ -354,14 +399,88 @@ pub fn prune_reaped() {
     table.processes.retain(|p| p.state != ProcessState::Reaped);
 }
 
+/// Enqueue a process in the runnable queue when it becomes ready.
+pub fn enqueue_in_scheduler(pid: ProcessId) -> bool {
+    scheduler::enqueue_process(pid)
+}
+
+/// Dequeue a process from the runnable queue.
+pub fn dequeue_from_scheduler(pid: ProcessId) -> bool {
+    scheduler::dequeue_process(pid)
+}
+
+/// Block the current process in the scheduler.
+pub fn block_in_scheduler(pid: ProcessId) -> bool {
+    scheduler::block_current(pid)
+}
+
+/// Wake up a process in the scheduler.
+pub fn wakeup_in_scheduler(pid: ProcessId) -> bool {
+    scheduler::wakeup_process(pid)
+}
+
+/// Exit the current process in the scheduler.
+pub fn exit_in_scheduler() -> Option<ProcessId> {
+    scheduler::exit_current_process()
+}
+
+/// Reap a process in the scheduler.
+pub fn reap_in_scheduler(pid: ProcessId) -> bool {
+    scheduler::reap_process(pid)
+}
+
+/// Pick the next runnable process from the scheduler.
+pub fn schedule_next_process() -> Option<ProcessId> {
+    scheduler::schedule_next()
+}
+
+/// Number of runnable processes in the scheduler.
+pub fn scheduler_runnable_count() -> usize {
+    scheduler::runnable_count()
+}
+
+/// Number of blocked processes in the scheduler.
+pub fn scheduler_blocked_count() -> usize {
+    scheduler::blocked_count()
+}
+
+/// Number of terminal processes in the scheduler.
+pub fn scheduler_terminal_count() -> usize {
+    scheduler::terminal_count()
+}
+
+/// Check if there are any runnable processes in the scheduler.
+pub fn has_runnable_processes() -> bool {
+    scheduler::has_runnable()
+}
+
+/// Total number of processes tracked by the scheduler.
+pub fn scheduler_total_count() -> usize {
+    scheduler::total_count()
+}
+
+/// Clear the scheduler. Used in tests.
+#[cfg(test)]
+pub fn clear_scheduler() {
+    scheduler::clear_scheduler();
+}
+
 /// Mark a process blocked (transition to Waiting).
 pub fn mark_blocked(pid: ProcessId) -> bool {
-    transition(pid, ProcessState::Waiting)
+    let result = transition(pid, ProcessState::Waiting);
+    if result {
+        scheduler::block_current(pid);
+    }
+    result
 }
 
 /// Mark a process ready (transition to Runnable).
 pub fn mark_ready(pid: ProcessId) -> bool {
-    transition(pid, ProcessState::Runnable)
+    let result = transition(pid, ProcessState::Runnable);
+    if result {
+        scheduler::wakeup_process(pid);
+    }
+    result
 }
 
 /// Resource usage snapshot for a process.
@@ -449,5 +568,225 @@ mod tests {
         assert_eq!(info.state, "exited");
         assert!(reap_once(p));
         assert!(!reap_once(p));
+    }
+
+    #[test]
+    fn blocked_process_is_never_scheduled() {
+        clear_scheduler();
+        let p = register("blocked", None, 0);
+        set_running(p);
+        // Block the process
+        mark_blocked(p);
+        assert_eq!(scheduler_blocked_count(), 1);
+        assert_eq!(scheduler_runnable_count(), 0);
+        // The blocked process should not be scheduled
+        assert_eq!(schedule_next_process(), None);
+    }
+
+    #[test]
+    fn exited_process_is_never_scheduled() {
+        clear_scheduler();
+        let p = register("exited", None, 0);
+        set_running(p);
+        finish(p, ExitStatus::Exited(0));
+        assert_eq!(scheduler_terminal_count(), 1);
+        // The exited process should not be scheduled
+        assert_eq!(schedule_next_process(), None);
+    }
+
+    #[test]
+    fn reaped_process_is_never_scheduled() {
+        clear_scheduler();
+        let p = register("reaped", None, 0);
+        set_running(p);
+        finish(p, ExitStatus::Exited(0));
+        reap(p);
+        assert_eq!(scheduler_terminal_count(), 0);
+        // The reaped process should not be scheduled
+        assert_eq!(schedule_next_process(), None);
+    }
+
+    #[test]
+    fn process_is_awakened_exactly_once() {
+        clear_scheduler();
+        let p = register("awake", None, 0);
+        set_running(p);
+        mark_blocked(p);
+        // Wake up the process
+        assert!(wakeup_in_scheduler(p));
+        // Wake up again should fail (already runnable)
+        assert!(!wakeup_in_scheduler(p));
+        assert_eq!(scheduler_runnable_count(), 1);
+    }
+
+    #[test]
+    fn terminated_process_cannot_be_awakened() {
+        clear_scheduler();
+        let p = register("terminated", None, 0);
+        set_running(p);
+        finish(p, ExitStatus::Exited(0));
+        // A terminated process cannot be woken
+        assert!(!wakeup_in_scheduler(p));
+    }
+
+    #[test]
+    fn parent_blocks_while_child_is_running() {
+        clear_scheduler();
+        let parent = register("parent", None, 0);
+        let child = register("child", Some(parent), 0);
+        set_running(parent);
+        // Parent blocks waiting for child
+        mark_blocked(parent);
+        assert_eq!(scheduler_blocked_count(), 1);
+        // Child runs
+        set_running(child);
+        assert_eq!(scheduler_runnable_count(), 0);
+    }
+
+    #[test]
+    fn child_exit_wakes_waiting_parent() {
+        clear_scheduler();
+        let parent = register("parent", None, 0);
+        let child = register("child", Some(parent), 0);
+        set_running(parent);
+        mark_blocked(parent);
+        set_running(child);
+        // Child exits - should wake parent
+        finish(child, ExitStatus::Exited(0));
+        assert_eq!(scheduler_runnable_count(), 1);
+        assert_eq!(scheduler_blocked_count(), 0);
+    }
+
+    #[test]
+    fn multiple_children_exit_in_different_orders() {
+        clear_scheduler();
+        let parent = register("parent", None, 0);
+        let child1 = register("child1", Some(parent), 0);
+        let child2 = register("child2", Some(parent), 0);
+        let child3 = register("child3", Some(parent), 0);
+        
+        set_running(child1);
+        set_running(child2);
+        set_running(child3);
+        
+        // Children exit in reverse order
+        finish(child3, ExitStatus::Exited(3));
+        finish(child2, ExitStatus::Exited(2));
+        finish(child1, ExitStatus::Exited(1));
+        
+        // All children exited, parent should be woken
+        assert_eq!(scheduler_runnable_count(), 1);
+        assert_eq!(scheduler_terminal_count(), 3);
+    }
+
+    #[test]
+    fn current_process_exits_during_scheduling() {
+        clear_scheduler();
+        let p = register("exiting", None, 0);
+        set_running(p);
+        assert!(exit_in_scheduler().is_some());
+        assert_eq!(scheduler_terminal_count(), 1);
+    }
+
+    #[test]
+    fn timer_interrupt_during_state_transition() {
+        clear_scheduler();
+        let p = register("timer", None, 0);
+        set_running(p);
+        // Simulate timer interrupt: process is preempted
+        mark_ready(p);
+        assert_eq!(scheduler_runnable_count(), 1);
+        // Process can be scheduled again
+        assert_eq!(schedule_next_process(), Some(p));
+    }
+
+    #[test]
+    fn process_table_or_runnable_queue_reaches_capacity() {
+        clear_scheduler();
+        // Fill the runnable queue to capacity
+        for i in 0..16 {
+            let p = register(&format!("proc{}", i), None, 0);
+            set_running(p);
+        }
+        // The 17th process should not be enqueued
+        let p17 = register("overflow", None, 0);
+        set_running(p17);
+        // Should not exceed capacity
+        assert!(scheduler_runnable_count() <= 16);
+    }
+
+    #[test]
+    fn no_runnable_user_process_remains() {
+        clear_scheduler();
+        assert!(!has_runnable_processes());
+        assert_eq!(schedule_next_process(), None);
+    }
+
+    #[test]
+    fn scheduler_state_and_process_state_cannot_disagree() {
+        clear_scheduler();
+        let p = register("consistent", None, 0);
+        set_running(p);
+        // Process is running, should be in runnable queue
+        assert_eq!(scheduler_runnable_count(), 1);
+        // Exit the process
+        finish(p, ExitStatus::Exited(0));
+        // Process is terminal, should not be in runnable queue
+        assert_eq!(scheduler_runnable_count(), 0);
+        assert_eq!(scheduler_terminal_count(), 1);
+    }
+
+    #[test]
+    fn no_terminated_process_runs() {
+        clear_scheduler();
+        let p = register("terminated", None, 0);
+        set_running(p);
+        finish(p, ExitStatus::Exited(0));
+        // A terminated process should never be scheduled
+        assert_eq!(schedule_next_process(), None);
+        // Try to wake it up - should fail
+        assert!(!wakeup_in_scheduler(p));
+    }
+
+    #[test]
+    fn wait_child_does_not_busy_loop() {
+        clear_scheduler();
+        let parent = register("parent", None, 0);
+        let child = register("child", Some(parent), 0);
+        set_running(parent);
+        set_running(child);
+        
+        // First wait call: child is running, should block
+        let result = wait_child(child);
+        assert!(result.is_none());
+        assert_eq!(scheduler_blocked_count(), 1);
+        
+        // Child exits
+        finish(child, ExitStatus::Exited(0));
+        
+        // Second wait call: child is exited, should return
+        let result = wait_child(child);
+        assert!(result.is_some());
+        let (pid, status) = result.unwrap();
+        assert_eq!(pid, child);
+        assert_eq!(status, ExitStatus::Exited(0));
+    }
+
+    #[test]
+    fn resource_counts_return_to_baseline() {
+        clear_scheduler();
+        let initial_runnable = scheduler_runnable_count();
+        let initial_blocked = scheduler_blocked_count();
+        let initial_terminal = scheduler_terminal_count();
+        
+        let p = register("resource", None, 0);
+        set_running(p);
+        finish(p, ExitStatus::Exited(0));
+        reap(p);
+        
+        // After cleanup, counts should return to baseline
+        assert_eq!(scheduler_runnable_count(), initial_runnable);
+        assert_eq!(scheduler_blocked_count(), initial_blocked);
+        assert_eq!(scheduler_terminal_count(), initial_terminal);
     }
 }

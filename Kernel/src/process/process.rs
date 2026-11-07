@@ -27,6 +27,18 @@ impl ProcessState {
             ProcessState::Reaped => "reaped",
         }
     }
+
+    /// Returns true if this state is a terminal state from which no
+    /// transition is allowed.
+    pub fn is_terminal(self) -> bool {
+        matches!(self, ProcessState::Exited | ProcessState::Faulted | ProcessState::Reaped)
+    }
+
+    /// Returns true if the process is in a state that should never be
+    /// scheduled.
+    pub fn is_unscheduled(self) -> bool {
+        matches!(self, ProcessState::Exited | ProcessState::Faulted | ProcessState::Reaped | ProcessState::Waiting)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,7 +163,7 @@ impl AddressSpace {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct ProgramDescriptor {
     pub entry: u64,
 }
