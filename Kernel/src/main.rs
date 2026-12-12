@@ -1,5 +1,6 @@
 #![no_std]
 #![no_main]
+#![allow(dead_code, unused_variables, unused_imports, unused_mut)]
 
 extern crate alloc;
 
@@ -53,7 +54,6 @@ use bootloader_api::info::{BootInfo, MemoryRegionKind};
 
 use cpu::TIMER_FREQUENCY;
 use heap::HEAP_MAPPED_PAGES;
-use pmm::phys_alloc::PhysFrameAllocator;
 use vmm::mapper::Mapper;
 
 /// Base address of the physical-memory direct map.
@@ -132,26 +132,27 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     memory::report_summary(&summary);
 
     // Physical memory management initialization.
-    let mut pmm = PhysFrameAllocator::new();
-    if !pmm.init(regions) {
+    if !pmm::init_from_memory_map(regions) {
         panic!("pmm: initialization failed");
     }
     // The kernel keeps the numbers of the physical memory: the shell asks
     // the kernel for them long after the boot sequence is over.
-    sysinfo::record_frames(
-        pmm.total_frames(),
-        pmm.allocated_frames(),
-        pmm.free_frames(),
-    );
-    unsafe {
-        serial::write_str("Elvaris kernel: pmm: usable_regions=");
-        serial::write_fmt(core::format_args!("{}", pmm.usable_region_count()));
-        serial::write_str(" total_frames=");
-        serial::write_fmt(core::format_args!("{}", pmm.total_frames()));
-        serial::write_str(" allocated_frames=");
-        serial::write_fmt(core::format_args!("{}", pmm.allocated_frames()));
-        serial::write_newline();
-    }
+    pmm::with_allocator(|allocator| {
+        sysinfo::record_frames(
+            allocator.total_frames(),
+            allocator.allocated_frames(),
+            allocator.free_frames(),
+        );
+        unsafe {
+            serial::write_str("Elvaris kernel: pmm: usable_regions=");
+            serial::write_fmt(core::format_args!("{}", allocator.usable_region_count()));
+            serial::write_str(" total_frames=");
+            serial::write_fmt(core::format_args!("{}", allocator.total_frames()));
+            serial::write_str(" allocated_frames=");
+            serial::write_fmt(core::format_args!("{}", allocator.allocated_frames()));
+            serial::write_newline();
+        }
+    });
 
     // The physical-memory direct map is what makes the page tables reachable.
     let phys_offset = boot_info.physical_memory_offset.as_ref().copied();
@@ -159,23 +160,18 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         panic!("vmm: the bootloader did not provide a physical memory mapping");
     }
 
-    // SAFETY: CR3 belongs to the kernel address space and the direct map
-    // reported by the bootloader is present in it.
-    let mut mapper = match unsafe { Mapper::new(&mut pmm, phys_offset) } {
-        Ok(mapper) => mapper,
-        Err(err) => panic!("vmm: mapper creation failed: {:?}", err),
-    };
-
     // The registers of the local APIC live in a page outside the usable
     // physical memory, so the bootloader does not map them. The kernel maps
     // the page itself before it touches the local APIC.
-    if let Err(err) = mapper.map_page_to(
-        cpu::apic::LAPIC_VIRTUAL_BASE,
-        cpu::apic::LAPIC_PHYSICAL_BASE,
-        cpu::MMIO_PAGE_FLAGS,
-    ) {
-        panic!("cpu: could not map the local apic registers: {:?}", err);
-    }
+    with_mapper(phys_offset, |mapper| {
+        if let Err(err) = mapper.map_page_to(
+            cpu::apic::LAPIC_VIRTUAL_BASE,
+            cpu::apic::LAPIC_PHYSICAL_BASE,
+            cpu::MMIO_PAGE_FLAGS,
+        ) {
+            panic!("cpu: could not map the local apic registers: {:?}", err);
+        }
+    });
     cpu::apic::set_base(cpu::apic::LAPIC_VIRTUAL_BASE);
     unsafe {
         serial::write_str("Elvaris kernel: cpu: apic registers mapped at 0x");
@@ -189,9 +185,12 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     cpu::state::report();
 
     // Kernel heap: map the initial heap pages and hand them to the allocator.
-    if let Err(err) = heap::init(&mut mapper) {
-        panic!("heap: initialization failed: {:?}", err);
-    }
+    let frames_used = with_mapper(phys_offset, |mapper| {
+        if let Err(err) = heap::init(mapper) {
+            panic!("heap: initialization failed: {:?}", err);
+        }
+        mapper.take_allocated_frames()
+    });
     unsafe {
         serial::write_str("Elvaris kernel: heap: init ok\r\n");
     }
@@ -200,7 +199,6 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     // grow by at least the number of heap pages, and by no more than that
     // plus the page-table frames the mapping needed plus the frame the
     // mapper refuses to map (physical address zero).
-    let frames_used = mapper.take_allocated_frames();
     if frames_used < HEAP_MAPPED_PAGES as u64 || frames_used > HEAP_MAPPED_PAGES as u64 + 32 {
         panic!("heap: unexpected pmm frame usage: {}", frames_used);
     }
@@ -208,6 +206,90 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         serial::write_str("Elvaris kernel: heap: pmm_frames=");
         serial::write_fmt(core::format_args!("{}", frames_used));
         serial::write_str(" ok\r\n");
+    }
+
+    // Exercise process page-table ownership against the live PMM/VMM state.
+    // This verifies the memory groundwork, not independent process execution.
+    let allocator_frames_before = pmm::with_allocator(|allocator| allocator.allocated_frames());
+    let kernel_root = with_mapper(phys_offset, |mapper| mapper.pml4_address());
+    let physical_offset = phys_offset.unwrap();
+    let mut first_address_space =
+        match process::process::AddressSpace::create(physical_offset) {
+            Ok(address_space) => address_space,
+            Err(err) => panic!("process: address-space self-test failed: {:?}", err),
+        };
+    let mut second_address_space =
+        match process::process::AddressSpace::create(physical_offset) {
+            Ok(address_space) => address_space,
+            Err(err) => {
+                if first_address_space.cleanup(physical_offset) > 0 {
+                    panic!("process: first address-space cleanup failed");
+                }
+                panic!("process: second address-space self-test failed: {:?}", err);
+            }
+        };
+    if first_address_space.pml4_phys == kernel_root
+        || second_address_space.pml4_phys == kernel_root
+        || first_address_space.owned_frames_count == 0
+        || second_address_space.owned_frames_count == 0
+    {
+        panic!("process: address-space self-test did not create owned roots");
+    }
+    let first_data_frame = vmm::translate::translate(
+        first_address_space.pml4_phys,
+        physical_offset,
+        user::address::USER_DATA_BASE,
+    )
+    .map(|(frame, _)| frame)
+    .unwrap_or_else(|| panic!("process: first user data page is not mapped"));
+    let second_data_frame = vmm::translate::translate(
+        second_address_space.pml4_phys,
+        physical_offset,
+        user::address::USER_DATA_BASE,
+    )
+    .map(|(frame, _)| frame)
+    .unwrap_or_else(|| panic!("process: second user data page is not mapped"));
+    if first_data_frame == second_data_frame {
+        panic!("process: user data pages are shared between address spaces");
+    }
+    // SAFETY: the bootloader's direct map keeps the allocated frame
+    // accessible independently of which user root is active.
+    let first_data_byte =
+        unsafe { core::ptr::read_volatile(physical_offset.wrapping_add(first_data_frame) as *const u8) };
+    if first_data_byte != 0 {
+        panic!("process: a newly allocated user page was not zeroed");
+    }
+    if vmm::translate::translate(
+        first_address_space.pml4_phys,
+        physical_offset,
+        heap::HEAP_VIRT_BASE,
+    )
+    .is_none()
+        || vmm::translate::translate(
+            second_address_space.pml4_phys,
+            physical_offset,
+            heap::HEAP_VIRT_BASE,
+        )
+        .is_none()
+    {
+        panic!("process: kernel heap mapping was not retained");
+    }
+    let first_cleanup_failures = first_address_space.cleanup(physical_offset);
+    let second_cleanup_failures = second_address_space.cleanup(physical_offset);
+    if first_cleanup_failures > 0 || second_cleanup_failures > 0 {
+        panic!("process: address-space self-test cleanup failed");
+    }
+    let allocator_frames_after = pmm::with_allocator(|allocator| allocator.allocated_frames());
+    if allocator_frames_after != allocator_frames_before {
+        panic!(
+            "process: address-space cleanup changed PMM baseline: before={} after={}",
+            allocator_frames_before, allocator_frames_after
+        );
+    }
+    unsafe {
+        serial::write_str(
+            "Elvaris kernel: process: private address spaces isolated; PMM baseline restored\r\n",
+        );
     }
 
     // Exercise the heap: allocate, write, verify, free, exhaust.
@@ -382,7 +464,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
 
     // The filesystem of the machine. It holds the programs of the userland,
     // and it is the only way a user program reaches a file.
-    if let Err(err) = storage::initialize(&mut mapper) {
+    if let Err(err) = with_mapper(phys_offset, storage::initialize) {
         panic!("storage: the filesystem could not be created: {:?}", err);
     }
     unsafe {
@@ -408,10 +490,10 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
 
     user::report();
 
-    let outcome = match user::start(&mut mapper) {
-        Ok(outcome) => outcome,
-        Err(err) => panic!("user: could not start the user program: {:?}", err),
-    };
+    if let Err(err) = with_mapper(phys_offset, user::prepare) {
+        panic!("user: could not prepare the user program: {:?}", err);
+    }
+    let outcome = user::run();
 
     user::report_outcome(outcome);
 
@@ -435,13 +517,22 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
     };
     user::report_outcome(userland);
 
+    // Report process table for scheduler validation.
+    crate::process::report();
+
     unsafe {
         serial::write_str("Elvaris kernel: --- end user ---\r\n");
 
         serial::write_str("Elvaris kernel: pmm: allocated_frames=");
-        serial::write_fmt(core::format_args!("{}", pmm.allocated_frames()));
+        serial::write_fmt(core::format_args!(
+            "{}",
+            pmm::with_allocator(|allocator| allocator.allocated_frames())
+        ));
         serial::write_str(" free_frames=");
-        serial::write_fmt(core::format_args!("{}", pmm.free_frames()));
+        serial::write_fmt(core::format_args!(
+            "{}",
+            pmm::with_allocator(|allocator| allocator.free_frames())
+        ));
         serial::write_newline();
     }
 
@@ -455,6 +546,19 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
 
     // Halt. No scheduling, no subsystems yet.
     halt()
+}
+
+/// Run one virtual-memory operation with the global physical frame allocator.
+fn with_mapper<R>(phys_offset: Option<u64>, f: impl FnOnce(&mut Mapper<'_>) -> R) -> R {
+    pmm::with_allocator(|allocator| {
+        // SAFETY: CR3 is the kernel address space and the bootloader's direct
+        // map is available for every page table this mapper touches.
+        let mut mapper = match unsafe { Mapper::new(allocator, phys_offset) } {
+            Ok(mapper) => mapper,
+            Err(err) => panic!("vmm: mapper creation failed: {:?}", err),
+        };
+        f(&mut mapper)
+    })
 }
 
 /// Halt the CPU. With interrupts disabled this is a permanent stop.

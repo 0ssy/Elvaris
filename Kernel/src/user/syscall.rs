@@ -44,6 +44,8 @@
 //! | 11 | `shutdown()` | stop the machine |
 //! | 12 | `reboot()` | stop the machine |
 //! | 13 | `format_number(value, buffer, length)` | render a number |
+//! | 14 | `wait(pid)` | wait for a child and return its exit status |
+//! | 19 | `spawn(path, length, arguments, length)` | start a child without waiting |
 //!
 //! # The result
 //!
@@ -121,6 +123,9 @@ pub const SYS_GETGID: u64 = 18;
 /// `get_ppid()` - get parent process id.
 pub const SYS_GET_PPID: u64 = 16;
 
+/// The number of the `spawn` system call.
+pub const SYS_SPAWN: u64 = 19;
+
 /// The file descriptor of the console input.
 pub const STDIN: u64 = 0;
 
@@ -197,6 +202,7 @@ pub fn handle(frame: &mut InterruptFrame) {
         SYS_CLOSE => close(frame),
         SYS_STAT => stat(frame),
         SYS_EXEC => exec(frame),
+        SYS_SPAWN => spawn(frame),
         SYS_MEMINFO => meminfo(frame),
         SYS_PROCS => procs(frame),
         SYS_SHUTDOWN => shutdown(frame),
@@ -262,13 +268,32 @@ fn write(frame: &mut InterruptFrame) {
 ///
 /// The function does not return: the kernel takes the program down and
 /// resumes where it left user mode.
-fn exit(frame: &mut InterruptFrame) -> ! {
+fn exit(frame: &mut InterruptFrame) {
     let code = frame.rdi;
 
     unsafe {
         serial::write_str("Elvaris kernel: user: exit: code=");
         serial::write_fmt(core::format_args!("{}", code));
         serial::write_newline();
+    }
+
+    if let Some(pid) = process::current_process() {
+        if process::has_execution_context(pid) {
+            let Some(process_info) = process::find(pid) else {
+                session::terminate(session::OUTCOME_EXITED, code);
+            };
+            if process_info.parent.is_some() {
+                process::finish(pid, ExitStatus::Exited(code));
+                unsafe {
+                    serial::write_str("Elvaris kernel: process: child exited: ");
+                    serial::write_str(&process_info.name);
+                    serial::write_str(" status=");
+                    serial::write_fmt(core::format_args!("{}", code));
+                    serial::write_newline();
+                }
+                return;
+            }
+        }
     }
 
     session::terminate(session::OUTCOME_EXITED, code)
@@ -293,12 +318,37 @@ fn open(frame: &mut InterruptFrame) {
         }
     };
 
-    let result = storage::with_filesystem(|fs| fs.open(&path, flags));
-    frame.rax = match result {
-        Ok(Ok(handle)) => handle.raw() as u64 + FIRST_FILE_DESCRIPTOR,
-        Ok(Err(error)) => failure(fs_error_code(error)),
-        Err(_) => failure(error::NOT_MOUNTED),
+    let handle = match storage::with_filesystem(|fs| fs.open(&path, flags)) {
+        Ok(Ok(handle)) => handle,
+        Ok(Err(error)) => {
+            frame.rax = failure(fs_error_code(error));
+            return;
+        }
+        Err(_) => {
+            frame.rax = failure(error::NOT_MOUNTED);
+            return;
+        }
     };
+    let Some(pid) = process::current_process() else {
+        close_untracked_handle(handle);
+        frame.rax = failure(error::UNSUPPORTED);
+        return;
+    };
+    match process::add_open_handle(pid, handle.raw()) {
+        Ok(()) => frame.rax = handle.raw() as u64 + FIRST_FILE_DESCRIPTOR,
+        Err(process::ProcessResourceError::HandleLimit) => {
+            close_untracked_handle(handle);
+            frame.rax = failure(error::TOO_MANY_OPEN_FILES);
+        }
+        Err(process::ProcessResourceError::ProcessNotFound) => {
+            close_untracked_handle(handle);
+            frame.rax = failure(error::NOT_FOUND);
+        }
+        Err(process::ProcessResourceError::HandleNotOwned) => {
+            close_untracked_handle(handle);
+            frame.rax = failure(error::INVALID_ARGUMENT);
+        }
+    }
 }
 
 /// `read(fd, buffer, length)`: read a line of the console or read a file.
@@ -404,12 +454,23 @@ fn close(frame: &mut InterruptFrame) {
         frame.rax = failure(error::INVALID_ARGUMENT);
         return;
     };
-    let result = storage::with_filesystem(|fs| fs.close(handle));
-    frame.rax = match result {
-        Ok(Ok(())) => 0,
-        Ok(Err(error)) => failure(fs_error_code(error)),
-        Err(_) => failure(error::NOT_MOUNTED),
+    let Some(pid) = process::current_process() else {
+        frame.rax = failure(error::NOT_FOUND);
+        return;
     };
+    match storage::with_filesystem(|fs| fs.close(handle)) {
+        Ok(Ok(())) => match process::remove_open_handle(pid, handle.raw()) {
+            Ok(()) => frame.rax = 0,
+            Err(_) => {
+                unsafe {
+                    serial::write_str("Elvaris kernel: resource: closed handle was not owned\r\n");
+                }
+                frame.rax = failure(error::NOT_FOUND);
+            }
+        },
+        Ok(Err(error)) => frame.rax = failure(fs_error_code(error)),
+        Err(_) => frame.rax = failure(error::NOT_MOUNTED),
+    }
 }
 
 /// `stat(path, length, buffer)`: read the metadata of an object.
@@ -512,26 +573,255 @@ fn exec(frame: &mut InterruptFrame) {
         }
     };
 
-    let parent = None;
-    let pid = process::register(&path, parent, 0);
-    process::set_running(pid);
-
-    let result = exec::run(&prepared);
-    match result {
-        Ok(result) => {
-            process::finish(pid, exit_status(result.outcome));
-            let _ = crate::process::wait(Some(pid));
-            crate::process::cleanup_process(pid);
-            frame.rax = exec::exit_code(result.outcome);
-        }
-        Err(error) => {
-            process::finish(pid, ExitStatus::Pending);
-            let _ = crate::process::wait(Some(pid));
-            crate::process::cleanup_process(pid);
-            report_load_error("exec", error);
-            frame.rax = failure(load_error_code(error));
+    if let Some(parent) = process::current_process() {
+        if process::has_execution_context(parent) {
+            spawn_and_wait(frame, parent, &path, &prepared);
+            return;
         }
     }
+
+    let process_count_before = process::count();
+    let scheduler_counts_before = (
+        process::scheduler_runnable_count(),
+        process::scheduler_blocked_count(),
+        process::scheduler_terminal_count(),
+    );
+    let frame_count_before = crate::pmm::with_allocator(|allocator| allocator.allocated_frames());
+    let handle_count_before = match storage::with_filesystem(|fs| fs.open_handle_count()) {
+        Ok(count) => count,
+        Err(error) => {
+            frame.rax = failure(fs_error_code(error));
+            return;
+        }
+    };
+
+    let parent = process::current_process();
+    let Some(pid) = process::register(&path, parent, 0) else {
+        frame.rax = failure(error::NO_MEMORY);
+        return;
+    };
+
+    if let Some(parent_pid) = parent {
+        let _ = process::wait_child(pid);
+        let parent_blocked = process::find(parent_pid).is_some_and(|parent| {
+            parent.state == process::ProcessState::Waiting && parent.wait_target == Some(pid)
+        });
+        if !parent_blocked {
+            process::finish(pid, ExitStatus::Pending);
+            process::reap(pid);
+            frame.rax = failure(error::NOT_FOUND);
+            return;
+        }
+        unsafe {
+            serial::write_str("Elvaris kernel: process: parent blocked waiting for child: ");
+            serial::write_str(&path);
+            serial::write_newline();
+        }
+    }
+
+    process::set_running(pid);
+    unsafe {
+        serial::write_str("Elvaris kernel: process: child running: ");
+        serial::write_str(&path);
+        serial::write_newline();
+    }
+
+    let (status, return_value) = match exec::run(&prepared) {
+        Ok(result) => {
+            (
+                exit_status(result.outcome),
+                exec::exit_code(result.outcome),
+            )
+        }
+        Err(error) => {
+            report_load_error("exec", error);
+            (ExitStatus::Pending, failure(load_error_code(error)))
+        }
+    };
+    process::finish(pid, status);
+    unsafe {
+        serial::write_str("Elvaris kernel: process: child exited: ");
+        serial::write_str(&path);
+        serial::write_str(" status=");
+        match status {
+            ExitStatus::Exited(code) => {
+                serial::write_fmt(core::format_args!("{}", code));
+            }
+            other => serial::write_str(other.name()),
+        }
+        serial::write_newline();
+    }
+
+    if let Some(parent_pid) = parent {
+        process::set_running(parent_pid);
+        let Some((reaped_pid, _)) = process::wait_child(pid) else {
+            frame.rax = failure(error::NOT_FOUND);
+            return;
+        };
+        if reaped_pid != pid || process::find(pid).is_some() || process::wait_child(pid).is_some() {
+            panic!("process: child wait did not reap exactly once");
+        }
+        unsafe {
+            serial::write_str("Elvaris kernel: process: parent resumed after child: ");
+            serial::write_str(&path);
+            serial::write_newline();
+            serial::write_str("Elvaris kernel: process: child reaped exactly once: ");
+            serial::write_str(&path);
+            serial::write_newline();
+        }
+    } else {
+        process::reap(pid);
+    }
+
+    let handle_count_after = match storage::with_filesystem(|fs| fs.open_handle_count()) {
+        Ok(count) => count,
+        Err(error) => {
+            frame.rax = failure(fs_error_code(error));
+            return;
+        }
+    };
+    let scheduler_counts_after = (
+        process::scheduler_runnable_count(),
+        process::scheduler_blocked_count(),
+        process::scheduler_terminal_count(),
+    );
+    let frame_count_after = crate::pmm::with_allocator(|allocator| allocator.allocated_frames());
+    if process::count() != process_count_before
+        || scheduler_counts_after != scheduler_counts_before
+        || frame_count_after != frame_count_before
+        || handle_count_after != handle_count_before
+    {
+        panic!(
+            "process: exec resource baseline changed: processes={}->{} scheduler={:?}->{:?} frames={}->{} handles={}->{}",
+            process_count_before,
+            process::count(),
+            scheduler_counts_before,
+            scheduler_counts_after,
+            frame_count_before,
+            frame_count_after,
+            handle_count_before,
+            handle_count_after
+        );
+    }
+    unsafe {
+        serial::write_str("Elvaris kernel: process: child resource baseline restored\r\n");
+    }
+
+    frame.rax = return_value;
+}
+
+/// `spawn(path, length, arguments, length)`: create a runnable child.
+fn spawn(frame: &mut InterruptFrame) {
+    let path = match read_text(frame.rdi, frame.rsi) {
+        Ok(path) => path,
+        Err(code) => {
+            frame.rax = failure(code);
+            return;
+        }
+    };
+    let arguments = match read_text(frame.rdx, frame.rcx) {
+        Ok(arguments) => arguments,
+        Err(code) => {
+            frame.rax = failure(code);
+            return;
+        }
+    };
+    let Some(parent) = process::current_process() else {
+        frame.rax = failure(error::UNSUPPORTED);
+        return;
+    };
+    if !process::has_execution_context(parent) {
+        frame.rax = failure(error::UNSUPPORTED);
+        return;
+    }
+
+    let prepared = match storage::with_filesystem(|fs| exec::prepare(fs, &path, &arguments)) {
+        Ok(Ok(program)) => program,
+        Ok(Err(load_error)) => {
+            report_load_error("spawn", load_error);
+            frame.rax = failure(load_error_code(load_error));
+            return;
+        }
+        Err(fs_error) => {
+            frame.rax = failure(fs_error_code(fs_error));
+            return;
+        }
+    };
+    let Some(child) = process::register(&path, Some(parent), 0) else {
+        frame.rax = failure(error::NO_MEMORY);
+        return;
+    };
+    if let Err(load_error) = exec::prepare_process(child, &prepared) {
+        report_load_error("spawn", load_error);
+        process::finish(child, ExitStatus::Pending);
+        process::reap(child);
+        frame.rax = failure(load_error_code(load_error));
+        return;
+    }
+    if !process::transition(child, process::ProcessState::Runnable) {
+        process::finish(child, ExitStatus::Pending);
+        process::reap(child);
+        frame.rax = failure(error::NO_MEMORY);
+        return;
+    }
+
+    unsafe {
+        serial::write_str("Elvaris kernel: process: spawned: ");
+        serial::write_str(&path);
+        serial::write_str(" pid=");
+        serial::write_fmt(core::format_args!("{}", child.0));
+        serial::write_newline();
+    }
+    frame.rax = child.0;
+}
+
+fn spawn_and_wait(
+    frame: &mut InterruptFrame,
+    parent: process::process::ProcessId,
+    path: &str,
+    prepared: &exec::Prepared,
+) {
+    let Some(child) = process::register(path, Some(parent), 0) else {
+        frame.rax = failure(error::NO_MEMORY);
+        return;
+    };
+
+    if let Err(load_error) = exec::prepare_process(child, prepared) {
+        report_load_error("exec", load_error);
+        process::finish(child, ExitStatus::Pending);
+        process::reap(child);
+        frame.rax = failure(load_error_code(load_error));
+        return;
+    }
+    if !process::transition(child, process::ProcessState::Runnable) {
+        process::finish(child, ExitStatus::Pending);
+        process::reap(child);
+        frame.rax = failure(error::NO_MEMORY);
+        return;
+    }
+    if process::wait_child(child).is_some() {
+        panic!("process: active child wait completed before child execution");
+    }
+
+    let blocked = process::find(parent).is_some_and(|parent| {
+        parent.state == process::ProcessState::Waiting && parent.wait_target == Some(child)
+    });
+    if !blocked {
+        process::finish(child, ExitStatus::Pending);
+        process::reap(child);
+        frame.rax = failure(error::NOT_FOUND);
+        return;
+    }
+
+    unsafe {
+        serial::write_str("Elvaris kernel: process: parent blocked waiting for child: ");
+        serial::write_str(path);
+        serial::write_newline();
+        serial::write_str("Elvaris kernel: process: child ready: ");
+        serial::write_str(path);
+        serial::write_newline();
+    }
+    frame.rax = 0;
 }
 
 /// `meminfo()`: report the memory of the machine.
@@ -550,6 +840,27 @@ fn procs(frame: &mut InterruptFrame) {
 fn wait(frame: &mut InterruptFrame) {
     let pid_arg = frame.rdi;
     let pid = if pid_arg == u64::MAX || pid_arg == 0 { None } else { Some(crate::process::process::ProcessId(pid_arg)) };
+
+    let Some(parent) = process::current_process() else {
+        frame.rax = failure(error::NOT_FOUND);
+        return;
+    };
+    if let Some(target) = pid {
+        let Some(child) = process::find(target) else {
+            frame.rax = failure(error::NOT_FOUND);
+            return;
+        };
+        if child.parent != Some(parent) {
+            frame.rax = failure(error::NOT_FOUND);
+            return;
+        }
+    } else {
+        if !process::inspect_all().iter().any(|child| child.parent == Some(parent.0)) {
+            frame.rax = failure(error::NOT_FOUND);
+            return;
+        }
+    }
+
     match crate::process::wait(pid) {
         Some((_pid, status)) => {
             let code = match status {
@@ -559,19 +870,31 @@ fn wait(frame: &mut InterruptFrame) {
             frame.rax = code;
         }
         None => {
-            frame.rax = failure(error::NOT_FOUND);
+            let blocked = process::find(parent).is_some_and(|process| {
+                process.state == process::ProcessState::Waiting
+                    && pid.is_none_or(|target| process.wait_target == Some(target))
+            });
+            if blocked {
+                unsafe {
+                    serial::write_str("Elvaris kernel: process: parent blocked in SYS_WAIT\r\n");
+                }
+            }
+            frame.rax = if blocked { 0 } else { failure(error::NOT_FOUND) };
         }
     }
 }
 
 /// `get_pid()`: get current process id.
 fn get_pid(frame: &mut InterruptFrame) {
-    frame.rax = 1;
+    frame.rax = process::current_process().map_or(0, |pid| pid.0);
 }
 
 /// `get_ppid()`: get parent process id.
 fn get_ppid(frame: &mut InterruptFrame) {
-    frame.rax = 0;
+    frame.rax = process::current_process()
+        .and_then(process::find)
+        .and_then(|current| current.parent)
+        .map_or(0, |parent| parent.0);
 }
 
 /// `shutdown()`: stop the machine.
@@ -590,12 +913,16 @@ fn shutdown(frame: &mut InterruptFrame) {
 
 /// `getuid()`: get current user id.
 fn getuid(frame: &mut InterruptFrame) {
-    frame.rax = 0; // root for now
+    frame.rax = process::current_process()
+        .and_then(process::find)
+        .map_or(crate::security::ROOT_UID, |current| current.security.uid);
 }
 
 /// `getgid()`: get current group id.
 fn getgid(frame: &mut InterruptFrame) {
-    frame.rax = 0;
+    frame.rax = process::current_process()
+        .and_then(process::find)
+        .map_or(crate::security::ROOT_GID, |current| current.security.gid);
 }
 
 
@@ -629,11 +956,22 @@ fn format_number(frame: &mut InterruptFrame) {
 }
 
 /// Reject a system call the kernel does not know.
-fn unknown_syscall(number: u64) -> ! {
+fn unknown_syscall(number: u64) {
     unsafe {
         serial::write_str("Elvaris kernel: user: invalid system call: number=");
         serial::write_fmt(core::format_args!("{}", number));
         serial::write_newline();
+    }
+
+    if let Some(pid) = process::current_process() {
+        if process::has_execution_context(pid)
+            && process::find(pid).is_some_and(|process| process.parent.is_some())
+        {
+            process::finish(pid, ExitStatus::Rejected(crate::process::process::RejectInfo {
+                reason: number,
+            }));
+            return;
+        }
     }
 
     session::terminate(session::OUTCOME_REJECTED, number)
@@ -683,7 +1021,23 @@ fn handle_of(fd: u64) -> Option<FileHandle> {
     if index > u32::MAX as u64 {
         return None;
     }
-    Some(FileHandle(index as u32))
+    let handle = FileHandle(index as u32);
+    let pid = process::current_process()?;
+    process::owns_open_handle(pid, handle.raw()).then_some(handle)
+}
+
+fn close_untracked_handle(handle: FileHandle) {
+    match storage::with_filesystem(|fs| fs.close(handle)) {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => unsafe {
+            serial::write_str("Elvaris kernel: resource: rollback close failed: ");
+            serial::write_str(error.description());
+            serial::write_newline();
+        },
+        Err(_) => unsafe {
+            serial::write_str("Elvaris kernel: resource: rollback close failed: filesystem unavailable\r\n");
+        },
+    }
 }
 
 /// The flags a program may ask for.
@@ -811,6 +1165,7 @@ fn load_error_code(error: LoadError) -> u64 {
         LoadError::ProgramTooLarge => error::INVALID_ARGUMENT,
         LoadError::ArgumentsTooLarge => error::INVALID_ARGUMENT,
         LoadError::OutOfMemory => error::NO_MEMORY,
+        LoadError::CleanupFailed => error::IO,
         LoadError::Mapping(_) => error::IO,
         LoadError::InvalidPath => error::INVALID_ARGUMENT,
     }

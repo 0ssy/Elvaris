@@ -1,0 +1,172 @@
+[2J[001;001H[=3h[2J[001;001H[2J[001;001H[8;042;160t[2J[001;001H[2J[001;001H[8;056;240t[2J[001;001HBdsDxe: loading Boot0003 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1,0x1)/Ata(Primary,Master,0x0)
+BdsDxe: starting Boot0003 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1,0x1)/Ata(Primary,Master,0x0)
+INFO : Framebuffer info: FrameBufferInfo { byte_len: 4096000, width: 1280, height: 800, pixel_format: Bgr, bytes_per_pixel: 4, stride: 1280 }
+INFO : UEFI bootloader started
+INFO : Using framebuffer at 0x80000000
+INFO : Reading configuration from disk was successful
+INFO : Trying to load ramdisk via Disk
+INFO : Ramdisk not found.
+TRACE: exiting boot services
+TRACE: switching to new level 4 table
+INFO : New page table at: PhysFrame[4KiB](0x101000)
+INFO : Elf file loaded at Pointer {
+    addr: 0x000000000d966000,
+    metadata: 3956432,
+}
+INFO : virtual_address_offset: 0x10000000000
+INFO : Handling Segment: Ph64(ProgramHeader64 { type_: Ok(Load), flags: Flags(4), offset: 0, virtual_addr: 0, physical_addr: 0, file_size: ec24, mem_size: ec24, align: 1000 })
+INFO : Handling Segment: Ph64(ProgramHeader64 { type_: Ok(Load), flags: Flags(5), offset: ec30, virtual_addr: fc30, physical_addr: fc30, file_size: 5a39f, mem_size: 5a39f, align: 1000 })
+INFO : Handling Segment: Ph64(ProgramHeader64 { type_: Ok(Load), flags: Flags(6), offset: 68fd0, virtual_addr: 6afd0, physical_addr: 6afd0, file_size: 6118, mem_size: 7030, align: 1000 })
+INFO : Mapping bss section
+INFO : Handling Segment: Ph64(ProgramHeader64 { type_: Ok(Load), flags: Flags(6), offset: 6f0f0, virtual_addr: 720f0, physical_addr: 720f0, file_size: 208, mem_size: d3a0, align: 1000 })
+INFO : Mapping bss section
+INFO : Entry point at: 0x1000001f570
+INFO : Creating GDT at PhysAddr(0x135000)
+INFO : Map framebuffer
+INFO : Map physical memory
+INFO : Allocate bootinfo
+INFO : Create Memory Map
+INFO : Create bootinfo
+INFO : Jumping to kernel entry point at VirtAddr(0x1000001f570)
+Elvaris kernel: started on x86-64
+Elvaris kernel: boot information received
+Elvaris kernel: usable memory regions: 93
+Elvaris kernel: --- BootInfo ---
+Elvaris kernel: api_version: 0.11.17
+Elvaris kernel: memory_regions: 109 entries
+Elvaris kernel: kernel_addr: 0xd966000
+Elvaris kernel: kernel_len: 0x3c5ed0
+Elvaris kernel: kernel_stack_bottom: 0x18000001000
+Elvaris kernel: kernel_stack_len: 0x14000
+Elvaris kernel: physical_memory_offset: some(18446603336221196288)
+Elvaris kernel: recursive_index: none
+Elvaris kernel: rsdp_addr: 0xf77e014
+Elvaris kernel: tls_template: none
+Elvaris kernel: ramdisk_addr: none
+Elvaris kernel: ramdisk_len: 0x0
+Elvaris kernel: framebuffer: present
+Elvaris kernel: framebuffer info: 1280x800 stride=1280 bpp=4
+Elvaris kernel: --- end BootInfo ---
+Elvaris kernel: --- memory map ---
+Elvaris kernel: region_count: 109
+Elvaris kernel: usable_count: 93
+Elvaris kernel: usable_total: 0xf1c1000
+Elvaris kernel: reserved_total: 0x80a000
+Elvaris kernel: largest_usable: [0x1780000, 0xbb6c000) size=0xa3ec000
+Elvaris kernel: memory map: valid
+Elvaris kernel: --- end memory map ---
+Elvaris kernel: pmm: usable_regions=93 total_frames=61889 allocated_frames=0
+Elvaris kernel: cpu: apic registers mapped at 0xfee00000
+Elvaris kernel: --- cpu state ---
+Elvaris kernel: cpu: vendor=AuthenticAMD family=15 model=11 stepping=1
+Elvaris kernel: cpu: cr0=0x80010033 cr2=0x0 cr3=0x101000 cr4=0x668
+Elvaris kernel: cpu: efer=0xd00 nx=true
+Elvaris kernel: cpu: gdt base=0x135000 limit=23 idt base=0xbb8af58 limit=4095 tr=0x48
+Elvaris kernel: cpu: interrupts_enabled=false apic_present=true apic_enabled=true apic_id=0
+Elvaris kernel: cpu: pic master_mask=0xff slave_mask=0xff
+Elvaris kernel: --- end cpu state ---
+Elvaris kernel: heap: init ok
+Elvaris kernel: heap: pmm_frames=262 ok
+Elvaris kernel: heap: self_test: alloc ok
+Elvaris kernel: heap: self_test: free ok
+Elvaris kernel: heap: self_test: exhaustion ok
+Elvaris kernel: heap: self_test ok
+Elvaris kernel: heap: base=0xffffa00000000000 reserved_bytes=67108864 mapped_pages=256
+Elvaris kernel: heap: frames=0x3000..0x5a9000
+Elvaris kernel: heap: capacity=1048576 used=0 free=1048544 blocks=1
+Elvaris kernel: security: event=security_init op=init result=allowed uid=0
+Elvaris kernel: security: initialized
+Elvaris kernel: security: event=device_manager op=init result=allowed resource=device
+device: device_manager id=0 op=init result=allowed
+Elvaris kernel: security: event=discovered op=pci_enumerate result=allowed resource=device
+device: discovered id=1 op=pci_enumerate result=allowed
+Elvaris kernel: security: event=discovered op=pci_enumerate result=allowed resource=device
+device: discovered id=2 op=pci_enumerate result=allowed
+Elvaris kernel: security: event=discovered op=pci_enumerate result=allowed resource=device
+device: discovered id=3 op=pci_enumerate result=allowed
+Elvaris kernel: security: event=discovered op=pci_enumerate result=allowed resource=device
+device: discovered id=4 op=pci_enumerate result=allowed
+Elvaris kernel: security: event=discovered op=pci_enumerate result=allowed resource=device
+device: discovered id=5 op=pci_enumerate result=allowed
+Elvaris kernel: security: event=discovered op=pci_enumerate result=allowed resource=device
+device: discovered id=6 op=pci_enumerate result=allowed
+Elvaris kernel: device: discovered 6 pci devices
+device: registry contains 6 devices
+device: id=1 class=Other bus=Pci vendor=0x8086 product=0x1237 state=Discovered power=Unknown
+device: id=2 class=Other bus=Pci vendor=0x8086 product=0x7000 state=Discovered power=Unknown
+device: id=3 class=Other bus=Pci vendor=0x8086 product=0x7010 state=Discovered power=Unknown
+device: id=4 class=Other bus=Pci vendor=0x8086 product=0x7113 state=Discovered power=Unknown
+device: id=5 class=Other bus=Pci vendor=0x1234 product=0x1111 state=Discovered power=Unknown
+device: id=6 class=Other bus=Pci vendor=0x8086 product=0x100e state=Discovered power=Unknown
+input: subsystem initialized
+Elvaris kernel: input: initialized
+power: subsystem initialized
+Elvaris kernel: power: initialized
+sleep: subsystem initialized
+Elvaris kernel: sleep: initialized
+Elvaris kernel: network: interface initialized
+Elvaris kernel: network: mac=52:54:00:12:34:56
+Elvaris kernel: network: address configured
+Elvaris kernel: network: arp resolved
+Elvaris kernel: --- end heap ---
+Elvaris kernel: cpu: tss prepared
+Elvaris kernel: cpu: gdt: lgdt done
+Elvaris kernel: cpu: gdt: segments reloaded
+Elvaris kernel: cpu: gdt: tss loaded
+Elvaris kernel: cpu: gdt installed
+Elvaris kernel: cpu: gdt installed base=0x10000072390 limit=55
+Elvaris kernel: cpu: tss installed base=0x10000072260 limit=103 ist1=0x10000077440
+Elvaris kernel: cpu: idt installed base=0x10000072440 limit=4095
+Elvaris kernel: cpu: pic remapped master=0x20 slave=0x28
+Elvaris kernel: cpu: kernel_stack_top=0x18000015000 timer_hz=100
+Elvaris kernel: cpu: interrupts enabled
+Elvaris kernel: interrupts: timer_ticks=5 hardware_interrupts=1 total=6
+Elvaris kernel: interrupts: timer ok
+Elvaris kernel: cpu: apic_enabled=true pit_divisor=11932
+Elvaris kernel: --- end interrupts ---
+Elvaris kernel: storage: probe 0:0 vendor=8086 device=1237
+Elvaris kernel: storage: probe 0:1 vendor=ffff device=ffff
+Elvaris kernel: storage: probe 1:0 vendor=8086 device=7000
+Elvaris kernel: storage: probe 1:1 vendor=8086 device=7010
+Elvaris kernel: storage: probe 2:0 vendor=1234 device=1111
+Elvaris kernel: storage: probe 2:1 vendor=ffff device=ffff
+Elvaris kernel: storage: probe 3:0 vendor=8086 device=100e
+Elvaris kernel: storage: probe 3:1 vendor=ffff device=ffff
+Elvaris kernel: storage: probe 4:0 vendor=ffff device=ffff
+Elvaris kernel: storage: probe 4:1 vendor=ffff device=ffff
+Elvaris kernel: storage: probe 5:0 vendor=ffff device=ffff
+Elvaris kernel: storage: probe 5:1 vendor=ffff device=ffff
+Elvaris kernel: storage: probe 6:0 vendor=ffff device=ffff
+Elvaris kernel: storage: probe 6:1 vendor=ffff device=ffff
+Elvaris kernel: storage: probe 7:0 vendor=ffff device=ffff
+Elvaris kernel: storage: probe 7:1 vendor=ffff device=ffff
+Elvaris kernel: storage: block devices on the bus: 0
+Elvaris kernel: storage: the system was installed
+Elvaris kernel: storage: the filesystem is in memory
+Elvaris kernel: storage: the filesystem is mounted
+Elvaris kernel: user: interrupt stack=0xffffa0000001a3c0
+Elvaris kernel: user: address space: start=0x8000000000 end=0x8000006000
+Elvaris kernel: user: region: base=0x8000000000 pages=1
+Elvaris kernel: user: region: base=0x8000001000 pages=1
+Elvaris kernel: user: region: base=0x8000002000 pages=4
+Elvaris kernel: user: starting the user program
+Elvaris kernel: user: entry=0x8000000000 stack_top=0x8000006000
+Elvaris kernel: user: mapping: base=0x8000000000 entry=0x5ab027 entry=0x5ac027 entry=0x5ad027 entry=0x5aa005
+Elvaris kernel: user: mapping: base=0x8000001000 entry=0x5ab027 entry=0x5ac027 entry=0x5ad027 entry=0x80000000005ae067
+Elvaris kernel: user: mapping: base=0x8000002000 entry=0x5ab027 entry=0x5ac027 entry=0x5ad027 entry=0x80000000005af007
+Hello from user space!
+Elvaris kernel: user: exit: code=0
+Elvaris kernel: user: the user program ended
+Elvaris kernel: user: outcome=exited code=0
+Elvaris kernel: user: syscalls=2
+Elvaris kernel: user: fault in user program
+Elvaris kernel: user: fault: vector=14 name=Page Fault
+Elvaris kernel: user: fault: error_code=0x4 rip=0x800000002d rsp=0x8000006000
+Elvaris kernel: user: fault: address=0x8000006000
+Elvaris kernel: user: self_test: fault probe ok
+Elvaris kernel: user: invalid system call: number=99
+Elvaris kernel: user: self_test: unknown syscall probe ok
+Elvaris kernel: user: self_test ok
+Elvaris kernel: user: starting the userland: program=/init
+Elvaris shell. Type help for the commands.
+sh> 

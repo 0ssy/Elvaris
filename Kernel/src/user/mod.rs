@@ -35,6 +35,7 @@ pub mod syscall;
 #[cfg(test)]
 mod tests;
 
+use crate::fs::FileSystem;
 use crate::serial;
 use crate::user::address::{REGIONS, USER_CODE_FLAGS, USER_DATA_FLAGS, USER_STACK_TOP, UserRegion};
 use crate::user::session::Outcome;
@@ -69,6 +70,8 @@ pub enum UserError {
     ProgramTooLarge,
     /// The first program of the machine is not in the filesystem.
     ProgramNotFound,
+    /// The process table has no free slot for the first program.
+    ProcessTableFull,
     /// The self test of the user-mode subsystem did not behave as documented.
     SelfTestFailed,
 }
@@ -137,11 +140,16 @@ pub fn load_program(mapper: &mut Mapper) -> Result<(), UserError> {
     Ok(())
 }
 
-/// Prepare the user address space and run the user program.
-pub fn start(mapper: &mut Mapper) -> Result<Outcome, UserError> {
+/// Prepare the user address space without entering user mode.
+pub fn prepare(mapper: &mut Mapper) -> Result<(), UserError> {
     create_address_space(mapper)?;
     load_program(mapper)?;
+    report_mappings();
+    Ok(())
+}
 
+/// Run the prepared user program.
+pub fn run() -> Outcome {
     unsafe {
         serial::write_str("Elvaris kernel: user: starting the user program\r\n");
         serial::write_str("Elvaris kernel: user: entry=0x");
@@ -150,8 +158,6 @@ pub fn start(mapper: &mut Mapper) -> Result<Outcome, UserError> {
         serial::write_fmt(core::format_args!("{:x}", USER_STACK_TOP));
         serial::write_newline();
     }
-
-    report_mappings();
 
     let outcome = session::run(
         program::entry_address(),
@@ -165,7 +171,13 @@ pub fn start(mapper: &mut Mapper) -> Result<Outcome, UserError> {
         serial::write_str("Elvaris kernel: user: the user program ended\r\n");
     }
 
-    Ok(outcome)
+    outcome
+}
+
+/// Prepare the user address space and run the user program.
+pub fn start(mapper: &mut Mapper) -> Result<Outcome, UserError> {
+    prepare(mapper)?;
+    Ok(run())
 }
 
 /// Run the userland of the machine.
@@ -201,15 +213,18 @@ pub fn start_userland() -> Result<Outcome, UserError> {
         serial::write_newline();
     }
 
-    let pid = crate::process::register(INIT_PROGRAM, None, 0);
+    let resource_baseline = userland_resource_baseline();
+    let Some(pid) = crate::process::register(INIT_PROGRAM, None, 0) else {
+        return Err(UserError::ProcessTableFull);
+    };
     crate::process::set_running(pid);
 
     let result = exec::run(&prepared);
     match result {
         Ok(result) => {
             crate::process::finish(pid, exit_status(result.outcome));
-            let _ = crate::process::wait(Some(pid));
-            crate::process::cleanup_process(pid);
+            crate::process::reap(pid);
+            verify_userland_resource_baseline(resource_baseline);
             unsafe {
                 serial::write_str("Elvaris kernel: user: the userland ended: outcome=");
                 serial::write_fmt(core::format_args!("{:?}", result.outcome));
@@ -221,8 +236,8 @@ pub fn start_userland() -> Result<Outcome, UserError> {
         }
         Err(error) => {
             crate::process::finish(pid, crate::process::ExitStatus::Pending);
-            let _ = crate::process::wait(Some(pid));
-            crate::process::cleanup_process(pid);
+            crate::process::reap(pid);
+            verify_userland_resource_baseline(resource_baseline);
             unsafe {
                 serial::write_str("Elvaris kernel: user: the userland could not run: ");
                 serial::write_str(exec::load_error_description(error));
@@ -230,6 +245,56 @@ pub fn start_userland() -> Result<Outcome, UserError> {
             }
             Err(UserError::ProgramNotFound)
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UserlandResourceBaseline {
+    process_count: usize,
+    scheduler_total: usize,
+    scheduler_runnable: usize,
+    scheduler_blocked: usize,
+    scheduler_terminal: usize,
+    process_resources: (usize, usize),
+    pmm_frames: u64,
+    snapshot: crate::process::ResourceSnapshot,
+    filesystem_handles: usize,
+}
+
+fn userland_resource_baseline() -> UserlandResourceBaseline {
+    let filesystem_handles = crate::storage::with_filesystem(|fs| fs.open_handle_count())
+        .expect("user: filesystem unavailable while capturing resource baseline");
+    UserlandResourceBaseline {
+        process_count: crate::process::count(),
+        scheduler_total: crate::process::scheduler_total_count(),
+        scheduler_runnable: crate::process::scheduler_runnable_count(),
+        scheduler_blocked: crate::process::scheduler_blocked_count(),
+        scheduler_terminal: crate::process::scheduler_terminal_count(),
+        process_resources: crate::process::resource_totals(),
+        pmm_frames: crate::pmm::with_allocator(|allocator| allocator.allocated_frames()),
+        snapshot: crate::process::resource_snapshot(),
+        filesystem_handles,
+    }
+}
+
+fn verify_userland_resource_baseline(expected: UserlandResourceBaseline) {
+    crate::process::release_deferred_kernel_stacks();
+    let actual = userland_resource_baseline();
+    if actual != expected {
+        unsafe {
+            serial::write_str("Elvaris kernel: resource: userland baseline mismatch expected=");
+            serial::write_fmt(core::format_args!("{:?}", expected));
+            serial::write_str(" actual=");
+            serial::write_fmt(core::format_args!("{:?}", actual));
+            serial::write_newline();
+        }
+        panic!(
+            "user: process resource baseline changed: expected={:?} actual={:?}",
+            expected, actual
+        );
+    }
+    unsafe {
+        serial::write_str("Elvaris kernel: process: resource baseline restored\r\n");
     }
 }
 

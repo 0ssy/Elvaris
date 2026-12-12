@@ -1,14 +1,14 @@
 //! Running a program that the filesystem holds.
 //!
-//! The kernel owns exactly one user window, so only one program can be
-//! resident at a time. A program that starts another one therefore works in
-//! four steps:
+//! A program that starts another one runs it in a private address space.
+//! The parent is suspended in the kernel while the child runs, so it remains
+//! resident and needs no copy of its user window. A nested program therefore
+//! works in four steps:
 //!
-//! 1. The window is copied into the kernel heap.
-//! 2. The child program is loaded into the window and started.
+//! 1. A private address space and interrupt stack are allocated.
+//! 2. The child program is loaded into its address space and started.
 //! 3. The child program runs until it ends.
-//! 4. The window is written back, so that the caller finds itself exactly
-//!    where it was.
+//! 4. The child address space is released, and the caller resumes.
 //!
 //! Helper accessors/entry points are retained for host tests and staged exec
 //! flows; unused items in the kernel binary are intentional.
@@ -25,18 +25,21 @@
 //!
 //! # Limitations
 //!
-//! - The child program runs to completion: there is no scheduling, and the
-//!   caller waits.
-//! - The window is copied in and out for every program that is started.
+//! - `run` is the synchronous-exec path: its caller waits for the child.
+//!   Independently scheduled children use `prepare_process` and the process
+//!   interrupt contexts.
 //! - The nesting depth is limited by the memory the kernel heap has.
 
 use alloc::vec::Vec;
 
 use crate::cpu::tss;
+use crate::cpu::gdt::{USER_CODE_SELECTOR, USER_DATA_SELECTOR};
+use crate::cpu::vectors::InterruptFrame;
 use crate::fs::FileSystem;
+use crate::process::{self, process::ProcessId};
 use crate::user::argv::Arguments;
-use crate::user::loader::{self, LoadError};
-use crate::user::session::{self, Outcome};
+use crate::user::loader::{self, LoadedProgram, LoadError};
+use crate::user::session::{self, Outcome, USER_RFLAGS, USER_RPL};
 
 /// The size of the stack the events of a nested program are handled on.
 ///
@@ -79,6 +82,7 @@ pub fn load_error_description(error: LoadError) -> &'static str {
         LoadError::ProgramTooLarge => "the program does not fit into the code page",
         LoadError::ArgumentsTooLarge => "the arguments do not fit into the data page",
         LoadError::OutOfMemory => "the kernel heap is full",
+        LoadError::CleanupFailed => "resource cleanup failed",
         LoadError::Mapping(_) => "the virtual memory subsystem refused the mapping",
         LoadError::InvalidPath => "the path is not valid",
     }
@@ -124,20 +128,55 @@ pub fn prepare(
     })
 }
 
-/// Run a prepared program and return when it ends.
+/// Run a prepared program in a private address space and return when it ends.
 ///
-/// The window of the caller is saved before the program is loaded and
-/// restored when it ends, so the caller finds itself exactly where it was.
+/// The caller remains suspended in the kernel. Its address space is restored
+/// before this function returns.
 pub fn run(program: &Prepared) -> Result<ExecResult, LoadError> {
-    // The window of the caller is saved before the child program is loaded.
-    let saved = loader::save_window()?;
-    let loaded = loader::install(&program.image, &program.arguments)?;
+    let physical_offset = crate::vmm::physical_memory_offset();
+    if physical_offset == 0 {
+        return Err(LoadError::Mapping(
+            crate::vmm::mapper::MapError::NoPhysicalMemoryMapping,
+        ));
+    }
 
+    let mut address_space = crate::process::process::AddressSpace::create(physical_offset)
+        .map_err(LoadError::Mapping)?;
     // The events of the program need a stack of their own.
-    let stack =
-        crate::heap::alloc(NESTED_INTERRUPT_STACK_SIZE, 16).map_err(|_| LoadError::OutOfMemory)?;
+    let stack = match crate::heap::alloc(NESTED_INTERRUPT_STACK_SIZE, 16) {
+        Ok(stack) => stack,
+        Err(_) => {
+            cleanup_exec_resources(&mut address_space, physical_offset, None)?;
+            return Err(LoadError::OutOfMemory);
+        }
+    };
     let stack_top = stack.as_ptr() as u64 + NESTED_INTERRUPT_STACK_SIZE as u64;
+    let previous_root = unsafe { crate::vmm::page_table::current_pml4() };
     let previous_stack = tss::kernel_stack_top();
+
+    // SAFETY: the process root inherits the kernel mappings and physical
+    // direct map, and its user window is mapped privately by AddressSpace.
+    unsafe { crate::vmm::page_table::load_pml4(address_space.pml4_phys) };
+    let loaded = match loader::install(&program.image, &program.arguments) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            unsafe { crate::vmm::page_table::load_pml4(previous_root) };
+            cleanup_exec_resources(&mut address_space, physical_offset, Some(stack))?;
+            return Err(error);
+        }
+    };
+
+    if let Some(pid) = process::current_process() {
+        if process::find(pid).is_some_and(|process| process.execution_context.is_none()) {
+            let frame = user_frame(loaded);
+            if !process::install_execution_context(pid, frame, address_space.pml4_phys) {
+                unsafe { crate::vmm::page_table::load_pml4(previous_root) };
+                cleanup_exec_resources(&mut address_space, physical_offset, Some(stack))?;
+                return Err(LoadError::OutOfMemory);
+            }
+        }
+    }
+
     tss::set_privilege_stack(stack_top);
 
     let outcome = session::run(
@@ -151,12 +190,103 @@ pub fn run(program: &Prepared) -> Result<ExecResult, LoadError> {
     let syscalls = session::last_syscalls();
 
     tss::set_privilege_stack(previous_stack);
-    let _ = crate::heap::dealloc(stack, NESTED_INTERRUPT_STACK_SIZE);
-
-    // The caller finds itself exactly where it was.
-    loader::restore_window(&saved)?;
-
+    unsafe { crate::vmm::page_table::load_pml4(previous_root) };
+    cleanup_exec_resources(&mut address_space, physical_offset, Some(stack))?;
     Ok(ExecResult { outcome, syscalls })
+}
+
+fn cleanup_exec_resources(
+    address_space: &mut crate::process::process::AddressSpace,
+    physical_offset: u64,
+    stack: Option<core::ptr::NonNull<u8>>,
+) -> Result<(), LoadError> {
+    let stack_cleanup_failed = stack.is_some_and(|stack| {
+        match crate::heap::dealloc(stack, NESTED_INTERRUPT_STACK_SIZE) {
+            Ok(()) => false,
+            Err(error) => {
+                unsafe {
+                    crate::serial::write_str("Elvaris kernel: resource: exec stack release failed: ");
+                    crate::serial::write_fmt(core::format_args!("{:?}", error));
+                    crate::serial::write_newline();
+                }
+                true
+            }
+        }
+    });
+    let frame_cleanup_failed = address_space.cleanup(physical_offset) > 0;
+    if stack_cleanup_failed || frame_cleanup_failed {
+        Err(LoadError::CleanupFailed)
+    } else {
+        Ok(())
+    }
+}
+
+/// Prepare a process-owned address space, kernel stack, and first user frame.
+pub fn prepare_process(pid: ProcessId, program: &Prepared) -> Result<(), LoadError> {
+    let physical_offset = crate::vmm::physical_memory_offset();
+    if physical_offset == 0 {
+        return Err(LoadError::Mapping(
+            crate::vmm::mapper::MapError::NoPhysicalMemoryMapping,
+        ));
+    }
+
+    let mut address_space = crate::process::process::AddressSpace::create(physical_offset)
+        .map_err(LoadError::Mapping)?;
+    let previous_root = unsafe { crate::vmm::page_table::current_pml4() };
+    unsafe { crate::vmm::page_table::load_pml4(address_space.pml4_phys) };
+    let loaded = loader::install(&program.image, &program.arguments);
+    unsafe { crate::vmm::page_table::load_pml4(previous_root) };
+    let loaded = match loaded {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            cleanup_exec_resources(&mut address_space, physical_offset, None)?;
+            return Err(error);
+        }
+    };
+
+    if let Err(mut address_space) = process::install_address_space(pid, address_space) {
+        cleanup_exec_resources(&mut address_space, physical_offset, None)?;
+        return Err(LoadError::OutOfMemory);
+    }
+    let Some(process) = process::find(pid) else {
+        return Err(LoadError::OutOfMemory);
+    };
+    if !process::install_execution_context(pid, user_frame(loaded), process.address_space.pml4_phys)
+    {
+        process::finish(pid, process::ExitStatus::Pending);
+        if !process::reap(pid) {
+            return Err(LoadError::CleanupFailed);
+        }
+        return Err(LoadError::OutOfMemory);
+    }
+    Ok(())
+}
+
+fn user_frame(loaded: LoadedProgram) -> InterruptFrame {
+    InterruptFrame {
+        r15: 0,
+        r14: 0,
+        r13: 0,
+        r12: 0,
+        r11: 0,
+        r10: 0,
+        r9: 0,
+        r8: 0,
+        rdi: loaded.argc,
+        rsi: loaded.argv,
+        rbp: 0,
+        rbx: 0,
+        rdx: loaded.block,
+        rcx: loaded.block_length,
+        rax: 0,
+        vector: 0,
+        error_code: 0,
+        rip: loaded.entry,
+        cs: (USER_CODE_SELECTOR | USER_RPL) as u64,
+        rflags: USER_RFLAGS,
+        rsp: loaded.stack_pointer,
+        ss: (USER_DATA_SELECTOR | USER_RPL) as u64,
+    }
 }
 
 /// Read a program out of the filesystem and run it.

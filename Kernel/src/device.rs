@@ -636,6 +636,20 @@ pub fn device_snapshots() -> Vec<DeviceSnapshot> {
         .collect()
 }
 
+pub fn active_device_count() -> usize {
+    DEVICE_MANAGER
+        .lock()
+        .devices
+        .values()
+        .filter(|device| {
+            matches!(
+                device.state,
+                DeviceState::Binding | DeviceState::Active | DeviceState::Suspended
+            )
+        })
+        .count()
+}
+
 /// Print every device to the serial console.
 pub fn report() {
     let snapshots = device_snapshots();

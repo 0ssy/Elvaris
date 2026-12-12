@@ -45,6 +45,9 @@ pub const TABLE_FLAGS: u64 = entry_flags::PRESENT | entry_flags::WRITABLE;
 /// page itself is accessible from user mode.
 pub const USER_TABLE_FLAGS: u64 = TABLE_FLAGS | entry_flags::USER_ACCESSIBLE;
 
+/// Maximum frames one mapper operation may track without using the heap.
+const MAX_TRACKED_FRAMES: usize = 16;
+
 /// Error returned by mapping operations.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum MapError {
@@ -58,6 +61,10 @@ pub enum MapError {
     FrameNotAligned,
     /// No page-table frames available from the allocator.
     OutOfMemory,
+    /// A page-table index is outside the 512 entries supported by x86-64.
+    InvalidPageTableIndex,
+    /// Frame tracking was already enabled for this mapper.
+    TrackingAlreadyActive,
     /// The address is covered by a huge page, which this mapper cannot split.
     HugePageUnsupported,
     /// The address is not mapped.
@@ -133,8 +140,10 @@ pub struct Mapper<'a> {
     allocator: &'a mut PhysFrameAllocator,
     pml4_phys: u64,
     phys_offset: u64,
-    /// The number of frames the mapper took from the physical-memory
-    /// allocator since the last time the counter was taken.
+    track_allocations: bool,
+    allocated_frames: [u64; MAX_TRACKED_FRAMES],
+    allocated_frame_count: usize,
+    /// Total frames allocated since the last time the counter was taken.
     frames_allocated: u64,
 }
 
@@ -163,6 +172,9 @@ impl<'a> Mapper<'a> {
             allocator,
             pml4_phys: unsafe { current_pml4() },
             phys_offset: offset,
+            track_allocations: false,
+            allocated_frames: [0; MAX_TRACKED_FRAMES],
+            allocated_frame_count: 0,
             frames_allocated: 0,
         })
     }
@@ -206,17 +218,34 @@ impl<'a> Mapper<'a> {
         Ok(())
     }
 
-    /// Hand out the frames the mapper took since the last call.
+    /// Hand out up to `out.len()` frames allocated by this mapper.
+    ///
+    /// Frames that do not fit remain available for the next call.
     pub fn copy_allocated_frames(&mut self, out: &mut [u64]) -> usize {
-        // The existing counter only tracks the count, not individual frames,
-        // so this reports how many were taken without enumerating them.
-        let n = self.frames_allocated as usize;
-        let to_copy = n.min(out.len());
-        for slot in out.iter_mut().take(to_copy) {
-            *slot = 0;
+        let to_copy = self.allocated_frame_count.min(out.len());
+        out[..to_copy].copy_from_slice(&self.allocated_frames[..to_copy]);
+        if to_copy < self.allocated_frame_count {
+            self.allocated_frames
+                .copy_within(to_copy..self.allocated_frame_count, 0);
         }
-        self.frames_allocated = 0;
+        self.allocated_frame_count -= to_copy;
+        if self.allocated_frame_count == 0 {
+            self.track_allocations = false;
+        }
         to_copy
+    }
+
+    /// Track the physical frames allocated by subsequent mapping operations.
+    ///
+    /// This is opt-in because most boot-time mappings need only the allocation
+    /// count. The fixed tracking buffer is sized for one process user window.
+    pub fn begin_frame_tracking(&mut self) -> Result<(), MapError> {
+        if self.track_allocations {
+            return Err(MapError::TrackingAlreadyActive);
+        }
+        self.allocated_frame_count = 0;
+        self.track_allocations = true;
+        Ok(())
     }
 
     /// Base address of the physical-memory direct map.
@@ -238,6 +267,18 @@ impl<'a> Mapper<'a> {
         self.pml4_entry(index) & entry_flags::PRESENT != 0
     }
 
+    /// Clear one top-level entry in the page table currently targeted by the
+    /// mapper and return its previous value.
+    pub fn clear_pml4_entry(&mut self, index: usize) -> Result<u64, MapError> {
+        if index >= crate::vmm::page_table::ENTRIES_PER_TABLE {
+            return Err(MapError::InvalidPageTableIndex);
+        }
+        let pml4 = unsafe { self.table_at(self.pml4_phys) };
+        let previous = unsafe { (*pml4).get_entry(index) };
+        unsafe { (*pml4).set_entry(index, 0) };
+        Ok(previous)
+    }
+
     /// Translate a physical address into the direct map's virtual address.
     pub fn phys_to_virt(&self, phys: u64) -> u64 {
         phys.wrapping_add(self.phys_offset)
@@ -251,10 +292,22 @@ impl<'a> Mapper<'a> {
     /// the kernel directly needs such a run, because the parts of a request
     /// have to lie one behind the other.
     pub fn allocate_frames(&mut self, count: usize) -> Result<u64, MapError> {
+        if self.track_allocations
+            && count > MAX_TRACKED_FRAMES - self.allocated_frame_count
+        {
+            return Err(MapError::OutOfMemory);
+        }
         let address = self
             .allocator
             .allocate_contiguous_frames(count)
             .ok_or(MapError::OutOfMemory)?;
+        if self.track_allocations {
+            for index in 0..count {
+                self.allocated_frames[self.allocated_frame_count] =
+                    address + index as u64 * PAGE_SIZE;
+                self.allocated_frame_count += 1;
+            }
+        }
         self.frames_allocated += count as u64;
         Ok(address)
     }
@@ -274,16 +327,23 @@ impl<'a> Mapper<'a> {
     /// The frame at physical address zero is never used: the bootloader
     /// reserves it, and the Rust core library assumes that address zero is
     /// not a valid pointer, so mapping it would turn a null-pointer bug into
-    /// silent memory corruption. The PMM cannot reclaim frames, so a skipped
-    /// frame is wasted.
+    /// silent memory corruption. The bootloader reserves frame zero.
     fn allocate_frame(&mut self) -> Result<u64, MapError> {
         loop {
             let frame = self
                 .allocator
                 .allocate_frame()
                 .ok_or(MapError::OutOfMemory)?;
-            self.frames_allocated += 1;
             if frame != 0 {
+                if self.track_allocations {
+                    if self.allocated_frame_count == MAX_TRACKED_FRAMES {
+                        let _ = self.allocator.deallocate_frame(frame);
+                        return Err(MapError::OutOfMemory);
+                    }
+                    self.allocated_frames[self.allocated_frame_count] = frame;
+                    self.allocated_frame_count += 1;
+                }
+                self.frames_allocated += 1;
                 return Ok(frame);
             }
         }
@@ -297,6 +357,8 @@ impl<'a> Mapper<'a> {
     pub fn take_allocated_frames(&mut self) -> u64 {
         let frames = self.frames_allocated;
         self.frames_allocated = 0;
+        self.allocated_frame_count = 0;
+        self.track_allocations = false;
         frames
     }
 
@@ -414,6 +476,16 @@ impl<'a> Mapper<'a> {
     /// silent memory corruption.
     pub fn map_page(&mut self, virtual_addr: u64, flags: u64) -> Result<u64, MapError> {
         let frame = self.allocate_frame()?;
+        // A newly allocated user page must not expose data left by its
+        // previous owner. Clearing all mapper-allocated leaf pages also gives
+        // callers a deterministic initial state.
+        unsafe {
+            core::ptr::write_bytes(
+                self.phys_to_virt(frame) as *mut u8,
+                0,
+                PAGE_SIZE as usize,
+            );
+        }
         self.map_page_to(virtual_addr, frame, flags)?;
         Ok(frame)
     }

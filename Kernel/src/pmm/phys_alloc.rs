@@ -53,7 +53,7 @@ pub struct PhysFrameAllocator {
 }
 
 impl PhysFrameAllocator {
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             regions: [ManagedRegion { start: 0, end: 0, frame_count: 0 }; MAX_REGIONS],
             count: 0,

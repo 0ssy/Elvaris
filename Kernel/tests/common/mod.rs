@@ -22,6 +22,12 @@ use std::time::{Duration, Instant, SystemTime};
 /// Maximum time to wait for QEMU to finish before failing the test.
 pub const TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Maximum time to wait for the first shell prompt after the kernel starts
+/// userland. A missing prompt is a startup failure, not a reason to send
+/// commands blindly and wait through every later command timeout.
+const STARTUP_PROMPT_TIMEOUT: Duration = Duration::from_secs(20);
+const QEMU_EXIT_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Expected QEMU host exit code for a clean kernel boot.
 ///
 /// The `isa-debug-exit` device encodes the byte the guest wrote as
@@ -260,6 +266,9 @@ pub fn run_qemu_session_with_disk(
     commands: &[&str],
 ) -> std::io::Result<QemuOutput> {
     let (ovmf_code, ovmf_vars) = ovmf_files();
+    let firmware_dir = TempDir::new("qemu-firmware")?;
+    let firmware_vars = firmware_dir.file("OVMF_VARS.fd");
+    std::fs::copy(&ovmf_vars, &firmware_vars)?;
 
     // The test owns the port of the serial console, so that the guest
     // connects to a socket that is already there.
@@ -284,7 +293,10 @@ pub fn run_qemu_session_with_disk(
             ovmf_code.display()
         ),
         "-drive",
-        &format!("if=pflash,unit=1,format=raw,file={}", ovmf_vars.display()),
+        &format!(
+            "if=pflash,unit=1,format=raw,file={}",
+            firmware_vars.display()
+        ),
         "-drive",
         &format!("if=none,format=raw,file={},id=hd0", image.display()),
         "-device",
@@ -308,7 +320,6 @@ pub fn run_qemu_session_with_disk(
         "-serial",
         &format!("tcp:127.0.0.1:{port}"),
     ]);
-
     let mut child: Child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -332,12 +343,31 @@ pub fn run_qemu_session_with_disk(
 
     let mut serial = String::new();
     // The shell shows its prompt when it waits for a command.
-    let mut prompts = wait_for_prompt(&mut console, &mut serial, 0, &mut child);
+    let mut prompts = wait_for_prompt(
+        &mut console,
+        &mut serial,
+        0,
+        &mut child,
+        STARTUP_PROMPT_TIMEOUT,
+    );
+    if prompts == 0 {
+        let _ = child.kill();
+        let exit_code = child.wait()?.code().unwrap_or(-1);
+        drain_after_exit(&mut console, &mut serial);
+        let debug = stdout_reader.join().unwrap_or_default();
+        let stderr = stderr_reader.join().unwrap_or_default();
+        return Ok(QemuOutput {
+            exit_code,
+            stdout: serial,
+            stderr,
+            debug,
+        });
+    }
 
     for command in commands {
         writeln!(console, "{command}")?;
         console.flush()?;
-        prompts = wait_for_prompt(&mut console, &mut serial, prompts, &mut child);
+        prompts = wait_for_prompt(&mut console, &mut serial, prompts, &mut child, TIMEOUT);
     }
 
     // The shell stops, and with it the machine.
@@ -348,7 +378,7 @@ pub fn run_qemu_session_with_disk(
     drain(&mut console, &mut serial);
 
     let start = Instant::now();
-    let mut exit_code = -1;
+    let exit_code;
     loop {
         match child.try_wait()? {
             Some(status) => {
@@ -356,7 +386,7 @@ pub fn run_qemu_session_with_disk(
                 break;
             }
             None => {
-                if start.elapsed() >= TIMEOUT {
+                if start.elapsed() >= QEMU_EXIT_TIMEOUT {
                     let _ = child.kill();
                     let _ = child.wait();
                     exit_code = -1;
@@ -366,6 +396,7 @@ pub fn run_qemu_session_with_disk(
             }
         }
     }
+    drain_after_exit(&mut console, &mut serial);
 
     let debug = stdout_reader.join().unwrap_or_default();
     let stderr = stderr_reader.join().unwrap_or_default();
@@ -388,6 +419,7 @@ fn wait_for_prompt(
     serial: &mut String,
     seen: usize,
     child: &mut Child,
+    timeout: Duration,
 ) -> usize {
     let start = Instant::now();
     loop {
@@ -399,7 +431,7 @@ fn wait_for_prompt(
         if child.try_wait().ok().flatten().is_some() {
             return prompts;
         }
-        if start.elapsed() >= TIMEOUT {
+        if start.elapsed() >= timeout {
             return prompts;
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -414,6 +446,36 @@ fn drain(console: &mut TcpStream, serial: &mut String) {
             Ok(0) => return,
             Ok(count) => {
                 serial.push_str(&String::from_utf8_lossy(&buffer[..count]));
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+/// Drain serial bytes that were buffered by the guest as QEMU exited.
+fn drain_after_exit(console: &mut TcpStream, serial: &mut String) {
+    let start = Instant::now();
+    let mut last_data = start;
+    let mut buffer = [0u8; 4096];
+    while start.elapsed() < Duration::from_secs(2) {
+        match console.read(&mut buffer) {
+            Ok(0) => return,
+            Ok(count) => {
+                serial.push_str(&String::from_utf8_lossy(&buffer[..count]));
+                last_data = Instant::now();
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) && last_data.elapsed() < Duration::from_millis(500) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return;
             }
             Err(_) => return,
         }

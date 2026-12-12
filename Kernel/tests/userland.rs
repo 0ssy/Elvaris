@@ -41,7 +41,7 @@ const REQUIRED_MARKERS: &[&str] = &[
     // The built-in commands.
     "commands: help pwd ls cat echo ps mem clear shutdown reboot exit",
     "Elvaris kernel: ps: pid state name",
-    "Elvaris kernel: ps: 1 running /init",
+    "Elvaris kernel: ps: 1 waiting /init",
     "Elvaris kernel: ps: 2 running /bin/sh",
     "Elvaris kernel: mem: frames total=",
     "Elvaris kernel: mem: heap capacity=",

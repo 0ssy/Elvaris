@@ -15,7 +15,7 @@ use super::loader;
 use super::pointer::{PointerError, check_page_flags, page_count, validate_range};
 use super::program;
 use super::session::{self, USER_RFLAGS, USER_RPL};
-use super::syscall::{MAX_WRITE_LENGTH, SYS_EXIT, SYS_WRITE};
+use super::syscall::{MAX_WRITE_LENGTH, SYS_EXIT, SYS_SPAWN, SYS_WAIT, SYS_WRITE};
 use crate::cpu::gdt::{USER_CODE_SELECTOR, USER_DATA_SELECTOR};
 use crate::fs::{FileSystem, MemFs, OpenFlags, Permissions};
 use crate::vmm::page_table::entry_flags;
@@ -256,6 +256,8 @@ fn the_message_the_user_program_writes_is_not_empty() {
 fn the_system_call_numbers_are_stable() {
     assert_eq!(SYS_WRITE, 1);
     assert_eq!(SYS_EXIT, 2);
+    assert_eq!(SYS_WAIT, 14);
+    assert_eq!(SYS_SPAWN, 19);
     // A single write cannot produce more than the limit.
     assert!(MAX_WRITE_LENGTH > 0);
 }

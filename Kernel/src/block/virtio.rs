@@ -19,6 +19,9 @@ use crate::virtio::{Queue, Transport, VirtioError, queue_layout};
 use crate::vmm::mapper::Mapper;
 use crate::vmm::page_table::PAGE_SIZE;
 
+/// One synchronous request buffer is reused for every transfer.
+pub const MAX_REQUEST_BUFFERS: usize = 1;
+
 /// The kind of a request that reads a block.
 const REQUEST_READ: u32 = 0;
 

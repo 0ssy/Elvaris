@@ -128,3 +128,17 @@ pub unsafe fn current_pml4() -> u64 {
     unsafe { core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack)); }
     cr3 & !0xFFF // Clear lower 12 bits
 }
+
+/// Load a new physical address of the top-level page table into CR3.
+///
+/// # Safety
+///
+/// `pml4_phys` must be page-aligned and describe an address space that maps
+/// the currently executing kernel code, stack, and any data accessed after
+/// the switch.
+pub unsafe fn load_pml4(pml4_phys: u64) {
+    debug_assert_eq!(pml4_phys & (PAGE_SIZE - 1), 0);
+    unsafe {
+        core::arch::asm!("mov cr3, {}", in(reg) pml4_phys, options(nostack, preserves_flags));
+    }
+}

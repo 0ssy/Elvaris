@@ -16,7 +16,9 @@ use crate::cpu::vectors::{
 };
 use crate::exit;
 use crate::serial;
+use core::sync::atomic::{AtomicBool, Ordering};
 
+static TIMER_CONTEXT_SWITCH_REPORTED: AtomicBool = AtomicBool::new(false);
 /// Offset of the processor's own frame, relative to the address of the frame.
 ///
 /// The stub pushes fifteen general-purpose registers (120 bytes), the vector
@@ -59,6 +61,9 @@ macro_rules! define_stubs {
                 "push r15\n",
                 "mov rdi, rsp\n",
                 "call elvaris_exception_entry\n",
+                // The handler may select a different saved context. Until
+                // scheduling is active it returns the frame passed above.
+                "mov rsp, rax\n",
                 "pop r15\n",
                 "pop r14\n",
                 "pop r13\n",
@@ -264,24 +269,73 @@ pub static SPURIOUS_STUB: unsafe extern "C" fn() = isr_stub_255;
 
 /// The common entry point of every event.
 ///
-/// The handler dispatches on the vector. Fatal exceptions do not return; the
-/// timer tick and the hardware interrupts return, and the stub restores the
-/// interrupted state.
+/// The handler dispatches on the vector and returns the frame the stub should
+/// restore. Fatal exceptions do not return; schedulable user contexts return
+/// to the selected process, while blocked or terminal contexts stay in the
+/// kernel until another process becomes runnable.
 ///
 /// The system call is the one event a user program can raise. It returns to
 /// the user program like an ordinary interrupt does, unless the program
 /// ended, in which case the handler resumes the kernel instead.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn elvaris_exception_entry(frame: *mut InterruptFrame) {
+pub unsafe extern "C" fn elvaris_exception_entry(
+    frame: *mut InterruptFrame,
+) -> *mut InterruptFrame {
+    let interrupted_frame = frame;
     // SAFETY: the stub passes a pointer to the frame it built on the
     // interrupt stack. The handler may write the return value of a system
-    // call back into it; the stub restores the registers from the same
-    // memory.
+    // call back into it. The returned pointer must refer to a complete frame
+    // with the same layout, which the stub restores after the handler returns.
     let frame = unsafe { &mut *frame };
     let vector = frame.vector();
+    if vector == TIMER_VECTOR && !frame.from_user_mode() {
+        crate::cpu::timer::handle_timer_interrupt();
+        return interrupted_frame;
+    }
+    let interrupted_process = crate::process::current_process();
+    crate::process::release_deferred_kernel_stacks();
+
+    if let Some(pid) = interrupted_process {
+        if crate::process::has_execution_context(pid) {
+            crate::process::save_execution_frame(pid, frame);
+        }
+    }
 
     if is_exception(vector) {
-        fatal_exception(frame, vector);
+        if frame.from_user_mode()
+            && interrupted_process.is_some_and(|pid| {
+                crate::process::has_execution_context(pid)
+                    && crate::process::find(pid).is_some_and(|process| process.parent.is_some())
+            })
+        {
+            let pid = interrupted_process.expect("checked user process");
+            let fault = crate::process::process::FaultInfo {
+                vector,
+                error_code: frame.error_code(),
+                fault_address: if vector == crate::cpu::vectors::vector::PAGE_FAULT {
+                    read_cr2()
+                } else {
+                    0
+                },
+                rip: frame.rip(),
+                rsp: frame.rsp(),
+            };
+            crate::process::finish(
+                pid,
+                crate::process::ExitStatus::Faulted(fault),
+            );
+            unsafe {
+                serial::write_str("Elvaris kernel: process: child faulted: ");
+                if let Some(process) = crate::process::find(pid) {
+                    serial::write_str(&process.name);
+                }
+                serial::write_str(" vector=");
+                serial::write_fmt(core::format_args!("{}", vector));
+                serial::write_newline();
+            }
+        } else {
+            fatal_exception(frame, vector);
+        }
     } else if vector == crate::cpu::vectors::SYSCALL_VECTOR {
         crate::user::syscall::handle(frame);
     } else if is_hardware_interrupt(vector) {
@@ -294,6 +348,126 @@ pub unsafe extern "C" fn elvaris_exception_entry(frame: *mut InterruptFrame) {
         crate::cpu::timer::handle_spurious_interrupt();
     } else {
         unexpected_vector(frame, vector);
+    }
+
+    if vector == TIMER_VECTOR {
+        if let Some(pid) = interrupted_process {
+            if crate::process::has_execution_context(pid) {
+                if crate::process::find(pid)
+                    .is_some_and(|process| process.state == crate::process::ProcessState::Running)
+                {
+                    crate::process::record_cpu_tick(pid);
+                    if !crate::process::transition(pid, crate::process::ProcessState::Runnable) {
+                        panic!("process: timer could not ready the running process");
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(current) = crate::process::current_process() {
+        if Some(current) == interrupted_process
+            && crate::process::has_execution_context(current)
+        {
+            crate::process::save_execution_frame(current, frame);
+        }
+    } else {
+        crate::process::schedule_next_process();
+    }
+
+    let selected_process = crate::process::current_process();
+    let selected_frame = selected_process.and_then(crate::process::activate_execution_context);
+    if let Some(pid) = selected_process {
+        if let Some((child, status)) = crate::process::pending_wake_result(pid) {
+            let Some((reaped, result)) = crate::process::wait_child(child) else {
+                panic!("process: awakened parent could not reap its waiting child");
+            };
+            if reaped != child || result != status {
+                panic!("process: child wait result changed during wakeup");
+            }
+            let return_value = match status {
+                crate::process::ExitStatus::Exited(code) => code,
+                _ => crate::user::exec::ABNORMAL_EXIT_CODE,
+            };
+            if !crate::process::set_execution_return_value(pid, return_value) {
+                panic!("process: awakened parent has no saved syscall context");
+            }
+            unsafe {
+                serial::write_str("Elvaris kernel: process: parent resumed after child\r\n");
+                serial::write_str("Elvaris kernel: process: child reaped exactly once\r\n");
+            }
+        }
+    }
+
+    if let (Some(current), Some(selected_frame)) = (selected_process, selected_frame) {
+        if Some(current) != interrupted_process {
+            if vector == TIMER_VECTOR
+                && !TIMER_CONTEXT_SWITCH_REPORTED.swap(true, Ordering::Relaxed)
+            {
+                unsafe {
+                    serial::write_str(
+                        "Elvaris kernel: process: timer preemption switched context\r\n",
+                    );
+                }
+            }
+            if vector != TIMER_VECTOR {
+                if let Some(process) = crate::process::find(current) {
+                    unsafe {
+                        serial::write_str("Elvaris kernel: process: scheduled: ");
+                        serial::write_str(&process.name);
+                        serial::write_newline();
+                    }
+                }
+            }
+        }
+        return selected_frame;
+    }
+
+    let interrupted_state = interrupted_process
+        .and_then(crate::process::find)
+        .map(|process| process.state);
+    if must_park_unselected_context(interrupted_state) {
+        loop {
+            // A blocked or terminal process must never return to its saved
+            // user frame. Timer interrupts can select it after a later wake.
+            unsafe { crate::cpu::interrupts::sti_hlt() };
+        }
+    }
+
+    interrupted_frame
+}
+
+fn must_park_unselected_context(state: Option<crate::process::ProcessState>) -> bool {
+    state.is_some_and(crate::process::ProcessState::is_unscheduled)
+}
+
+#[cfg(test)]
+mod scheduler_return_tests {
+    use super::must_park_unselected_context;
+    use crate::process::ProcessState;
+
+    #[test]
+    fn blocked_and_terminal_contexts_are_never_returned_to() {
+        for state in [
+            ProcessState::Waiting,
+            ProcessState::Exited,
+            ProcessState::Faulted,
+            ProcessState::Reaped,
+        ] {
+            assert!(must_park_unselected_context(Some(state)));
+        }
+    }
+
+    #[test]
+    fn runnable_contexts_and_kernel_idle_frames_can_return() {
+        for state in [
+            ProcessState::Created,
+            ProcessState::Runnable,
+            ProcessState::Running,
+        ] {
+            assert!(!must_park_unselected_context(Some(state)));
+        }
+        assert!(!must_park_unselected_context(None));
     }
 }
 

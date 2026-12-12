@@ -1,0 +1,1163 @@
+warning: unused variable: `handles`
+   --> Kernel\src\process\mod.rs:159:17
+    |
+159 |             let handles: alloc::vec::Vec<u32> = process
+    |                 ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_handles`
+    |
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: `kernel` (lib) generated 1 warning (run `cargo fix --lib -p kernel` to apply 1 suggestion)
+warning: method `description` is never used
+  --> Kernel\src\block\mod.rs:75:18
+   |
+73 | impl BlockError {
+   | --------------- method in this implementation
+74 |     /// A short description of the error, used in the serial diagnostics.
+75 |     pub const fn description(&self) -> &'static str {
+   |                  ^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: struct `MemoryRegionCounts` is never constructed
+   --> Kernel\src\bootinfo.rs:129:12
+    |
+129 | pub struct MemoryRegionCounts {
+    |            ^^^^^^^^^^^^^^^^^^
+
+warning: associated function `from_regions` is never used
+   --> Kernel\src\bootinfo.rs:136:12
+    |
+135 | impl MemoryRegionCounts {
+    | ----------------------- associated function in this implementation
+136 |     pub fn from_regions(regions: &[bootloader_api::info::MemoryRegion]) -> Self {
+    |            ^^^^^^^^^^^^
+
+warning: constant `MAX_LINE_LENGTH` is never used
+  --> Kernel\src\console.rs:24:11
+   |
+24 | pub const MAX_LINE_LENGTH: usize = 1024;
+   |           ^^^^^^^^^^^^^^^
+
+warning: associated functions `write_str` and `write_newline` are never used
+  --> Kernel\src\console.rs:89:12
+   |
+78 | impl Console {
+   | ------------ associated functions in this implementation
+...
+89 |     pub fn write_str(text: &str) {
+   |            ^^^^^^^^^
+...
+94 |     pub fn write_newline() {
+   |            ^^^^^^^^^^^^^
+
+warning: constant `EXIT_UNEXPECTED_HALT` is never used
+  --> Kernel\src\exit.rs:23:11
+   |
+23 | pub const EXIT_UNEXPECTED_HALT: u32 = 0x12;
+   |           ^^^^^^^^^^^^^^^^^^^^
+
+warning: variant `NotEmpty` is never constructed
+  --> Kernel\src\fs\mod.rs:90:5
+   |
+74 | pub enum FsError {
+   |          ------- variant in this enum
+...
+90 |     NotEmpty,
+   |     ^^^^^^^^
+   |
+   = note: `FsError` has derived impls for the traits `Clone` and `Debug`, but these are intentionally ignored during dead code analysis
+
+warning: method `description` is never used
+   --> Kernel\src\fs\mod.rs:103:18
+    |
+101 | impl FsError {
+    | ------------ method in this implementation
+102 |     /// A short description of the error, used in the serial diagnostics.
+103 |     pub const fn description(&self) -> &'static str {
+    |                  ^^^^^^^^^^^
+
+warning: method `name` is never used
+   --> Kernel\src\fs\mod.rs:143:18
+    |
+141 | impl FileType {
+    | ------------- method in this implementation
+142 |     /// A short name of the kind, used in the diagnostics.
+143 |     pub const fn name(&self) -> &'static str {
+    |                  ^^^^
+
+warning: variant `UserGroup` is never constructed
+   --> Kernel\src\fs\mod.rs:159:5
+    |
+153 | pub enum Owner {
+    |          ----- variant in this enum
+...
+159 |     UserGroup { uid: u64, gid: u64 },
+    |     ^^^^^^^^^
+    |
+    = note: `Owner` has derived impls for the traits `Clone` and `Debug`, but these are intentionally ignored during dead code analysis
+
+warning: associated functions `public_read`, `public_execute`, `system_write`, `owner_only`, and `root_only` are never used
+   --> Kernel\src\fs\mod.rs:215:18
+    |
+213 | impl Permissions {
+    | ---------------- associated functions in this implementation
+214 |     /// The permissions of a file that everybody may read.
+215 |     pub const fn public_read() -> Self {
+    |                  ^^^^^^^^^^^
+...
+225 |     pub const fn public_execute() -> Self {
+    |                  ^^^^^^^^^^^^^^
+...
+245 |     pub const fn system_write() -> Self {
+    |                  ^^^^^^^^^^^^
+...
+255 |     pub const fn owner_only() -> Self {
+    |                  ^^^^^^^^^^
+...
+265 |     pub const fn root_only() -> Self {
+    |                  ^^^^^^^^^
+
+warning: associated items `read_write`, `read_write_create`, `create`, `truncate`, and `access` are never used
+   --> Kernel\src\fs\mod.rs:359:18
+    |
+335 | impl OpenFlags {
+    | -------------- associated items in this implementation
+...
+359 |     pub const fn read_write() -> Self {
+    |                  ^^^^^^^^^^
+...
+371 |     pub const fn read_write_create() -> Self {
+    |                  ^^^^^^^^^^^^^^^^^
+...
+382 |     pub const fn create() -> Self {
+    |                  ^^^^^^
+...
+393 |     pub const fn truncate() -> Self {
+    |                  ^^^^^^^^
+...
+404 |     pub const fn access(&self) -> Option<Access> {
+    |                  ^^^^^^
+
+warning: multiple methods are never used
+   --> Kernel\src\fs\mod.rs:447:8
+    |
+436 | pub trait FileSystem {
+    |           ---------- methods in this trait
+...
+447 |     fn unmount(&mut self) -> Result<(), FsError>;
+    |        ^^^^^^^
+...
+450 |     fn is_mounted(&self) -> bool;
+    |        ^^^^^^^^^^
+...
+476 |     fn duplicate(&mut self, handle: FileHandle) -> Result<FileHandle, FsError>;
+    |        ^^^^^^^^^
+...
+494 |     fn seek(&mut self, handle: FileHandle, position: u64) -> Result<u64, FsError>;
+    |        ^^^^
+...
+497 |     fn delete(&mut self, path: &str) -> Result<(), FsError>;
+    |        ^^^^^^
+...
+506 |     fn set_permissions(&mut self, path: &str, permissions: Permissions) -> Result<(), FsError>;
+    |        ^^^^^^^^^^^^^^^
+...
+512 |     fn open_handle_count(&self) -> usize;
+    |        ^^^^^^^^^^^^^^^^^
+
+warning: method `remove` is never used
+   --> Kernel\src\fs\memfs.rs:176:8
+    |
+114 | impl Node {
+    | --------- method in this implementation
+...
+176 |     fn remove(&mut self, name: &str) -> Option<Node> {
+    |        ^^^^^^
+
+warning: methods `identity`, `set_identity`, `device`, and `device_mut` are never used
+   --> Kernel\src\fs\memfs.rs:236:12
+    |
+206 | impl MemFs {
+    | ---------- methods in this implementation
+...
+236 |     pub fn identity(&self) -> Identity {
+    |            ^^^^^^^^
+...
+241 |     pub fn set_identity(&mut self, identity: Identity) {
+    |            ^^^^^^^^^^^^
+...
+246 |     pub fn device(&self) -> &dyn BlockDevice {
+    |            ^^^^^^
+...
+251 |     pub fn device_mut(&mut self) -> &mut dyn BlockDevice {
+    |            ^^^^^^^^^^
+
+warning: associated items `root`, `len`, `is_empty`, `join`, and `is_below` are never used
+   --> Kernel\src\fs\path.rs:65:12
+    |
+ 63 | impl Path {
+    | --------- associated items in this implementation
+ 64 |     /// The root of the filesystem.
+ 65 |     pub fn root() -> Self {
+    |            ^^^^
+...
+124 |     pub fn len(&self) -> usize {
+    |            ^^^
+...
+129 |     pub fn is_empty(&self) -> bool {
+    |            ^^^^^^^^
+...
+156 |     pub fn join(&self, name: &str) -> Result<Path, PathError> {
+    |            ^^^^
+...
+195 |     pub fn is_below(&self, directory: &Path) -> bool {
+    |            ^^^^^^^^
+
+warning: function `canonicalize` is never used
+   --> Kernel\src\fs\path.rs:213:8
+    |
+213 | pub fn canonicalize(text: &str) -> Result<String, PathError> {
+    |        ^^^^^^^^^^^^
+
+warning: enum `InputEvent` is never used
+ --> Kernel\src\input\event.rs:4:10
+  |
+4 | pub enum InputEvent {
+  |          ^^^^^^^^^^
+
+warning: associated function `from_byte` is never used
+  --> Kernel\src\input\event.rs:14:12
+   |
+13 | impl InputEvent {
+   | --------------- associated function in this implementation
+14 |     pub fn from_byte(byte: u8) -> Self {
+   |            ^^^^^^^^^
+
+warning: constant `QUEUE_CAPACITY` is never used
+ --> Kernel\src\input\queue.rs:5:11
+  |
+5 | pub const QUEUE_CAPACITY: usize = 256;
+  |           ^^^^^^^^^^^^^^
+
+warning: struct `InputQueue` is never constructed
+ --> Kernel\src\input\queue.rs:7:12
+  |
+7 | pub struct InputQueue {
+  |            ^^^^^^^^^^
+
+warning: associated items `new`, `push`, `pop`, `is_empty`, `is_full`, and `overflows` are never used
+  --> Kernel\src\input\queue.rs:16:18
+   |
+15 | impl InputQueue {
+   | --------------- associated items in this implementation
+16 |     pub const fn new() -> Self {
+   |                  ^^^
+...
+26 |     pub fn push(&mut self, event: InputEvent) -> bool {
+   |            ^^^^
+...
+37 |     pub fn pop(&mut self) -> Option<InputEvent> {
+   |            ^^^
+...
+47 |     pub fn is_empty(&self) -> bool {
+   |            ^^^^^^^^
+...
+51 |     pub fn is_full(&self) -> bool {
+   |            ^^^^^^^
+...
+55 |     pub fn overflows(&self) -> usize {
+   |            ^^^^^^^^^
+
+warning: methods `is_key_press`, `is_key_release`, `is_pointer`, and `is_button` are never used
+  --> Kernel\src\input\hardware.rs:58:12
+   |
+56 | impl HardwareInputEvent {
+   | ----------------------- methods in this implementation
+57 |     /// Whether the event is a key press (not release).
+58 |     pub fn is_key_press(&self) -> bool {
+   |            ^^^^^^^^^^^^
+...
+63 |     pub fn is_key_release(&self) -> bool {
+   |            ^^^^^^^^^^^^^^
+...
+68 |     pub fn is_pointer(&self) -> bool {
+   |            ^^^^^^^^^^
+...
+73 |     pub fn is_button(&self) -> bool {
+   |            ^^^^^^^^^
+
+warning: function `init_from_memory_map` is never used
+  --> Kernel\src\pmm\mod.rs:15:8
+   |
+15 | pub fn init_from_memory_map(regions: &[bootloader_api::info::MemoryRegion]) -> bool {
+   |        ^^^^^^^^^^^^^^^^^^^^
+
+warning: function `reserve_frame` is never used
+  --> Kernel\src\pmm\mod.rs:34:8
+   |
+34 | pub fn reserve_frame(addr: u64) {
+   |        ^^^^^^^^^^^^^
+
+warning: struct `Frame` is never constructed
+  --> Kernel\src\pmm\frame.rs:10:12
+   |
+10 | pub struct Frame {
+   |            ^^^^^
+
+warning: associated items `containing_address`, `start_address`, `end_address`, and `from_address` are never used
+  --> Kernel\src\pmm\frame.rs:17:12
+   |
+14 | impl Frame {
+   | ---------- associated items in this implementation
+...
+17 |     pub fn containing_address(addr: u64) -> Self {
+   |            ^^^^^^^^^^^^^^^^^^
+...
+24 |     pub fn start_address(&self) -> u64 {
+   |            ^^^^^^^^^^^^^
+...
+29 |     pub fn end_address(&self) -> u64 {
+   |            ^^^^^^^^^^^
+...
+33 |     pub fn from_address(addr: u64) -> Self {
+   |            ^^^^^^^^^^^^
+
+warning: function `normalize_region` is never used
+  --> Kernel\src\pmm\frame.rs:41:12
+   |
+41 |     pub fn normalize_region(region: &MemoryRegion) -> Option<(u64, u64)> {
+   |            ^^^^^^^^^^^^^^^^
+
+warning: function `frame_count` is never used
+  --> Kernel\src\pmm\frame.rs:58:8
+   |
+58 | pub fn frame_count(bytes: u64) -> u64 {
+   |        ^^^^^^^^^^^
+
+warning: methods `reserve_frame` and `deallocate_contiguous_frames` are never used
+   --> Kernel\src\pmm\phys_alloc.rs:126:12
+    |
+ 52 | impl PhysFrameAllocator {
+    | ----------------------- methods in this implementation
+...
+126 |     pub fn reserve_frame(&mut self, addr: u64) {
+    |            ^^^^^^^^^^^^^
+...
+310 |     pub fn deallocate_contiguous_frames(&mut self, addr: u64, count: usize) -> bool {
+    |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: field `offset` is never read
+   --> Kernel\src\pci.rs:121:9
+    |
+119 | pub struct Capability {
+    |            ---------- field in this struct
+120 |     /// The offset of the capability in the configuration space.
+121 |     pub offset: u16,
+    |         ^^^^^^
+    |
+    = note: `Capability` has derived impls for the traits `Clone` and `Debug`, but these are intentionally ignored during dead code analysis
+
+warning: method `length` is never used
+   --> Kernel\src\pci.rs:157:12
+    |
+135 | impl Capability {
+    | --------------- method in this implementation
+...
+157 |     pub fn length(&self) -> u32 {
+    |            ^^^^^^
+
+warning: methods `class_code` and `subclass_code` are never used
+   --> Kernel\src\pci.rs:256:12
+    |
+183 | impl Device {
+    | ----------- methods in this implementation
+...
+256 |     pub fn class_code(&self) -> u8 {
+    |            ^^^^^^^^^^
+...
+261 |     pub fn subclass_code(&self) -> u8 {
+    |            ^^^^^^^^^^^^^
+
+warning: function `find_by_class` is never used
+   --> Kernel\src\pci.rs:415:8
+    |
+415 | pub fn find_by_class(class: u8, subclass: u8) -> Vec<Device> {
+    |        ^^^^^^^^^^^^^
+
+warning: function `identity_db` is never used
+  --> Kernel\src\security\mod.rs:31:8
+   |
+31 | pub fn identity_db() -> &'static IdentityDb {
+   |        ^^^^^^^^^^^
+
+warning: constant `SERVICE_UID` is never used
+ --> Kernel\src\security\identity.rs:9:11
+  |
+9 | pub const SERVICE_UID: u64 = 65534;
+  |           ^^^^^^^^^^^
+
+warning: constant `SERVICE_GID` is never used
+  --> Kernel\src\security\identity.rs:10:11
+   |
+10 | pub const SERVICE_GID: u64 = 65534;
+   |           ^^^^^^^^^^^
+
+warning: struct `UserId` is never constructed
+  --> Kernel\src\security\identity.rs:13:12
+   |
+13 | pub struct UserId(pub u64);
+   |            ^^^^^^
+
+warning: struct `GroupId` is never constructed
+  --> Kernel\src\security\identity.rs:16:12
+   |
+16 | pub struct GroupId(pub u64);
+   |            ^^^^^^^
+
+warning: struct `Identity` is never constructed
+  --> Kernel\src\security\identity.rs:19:12
+   |
+19 | pub struct Identity {
+   |            ^^^^^^^^
+
+warning: associated items `root`, `user`, `service`, `system`, `is_privileged`, and `is_root` are never used
+  --> Kernel\src\security\identity.rs:25:18
+   |
+24 | impl Identity {
+   | ------------- associated items in this implementation
+25 |     pub const fn root() -> Self {
+   |                  ^^^^
+...
+29 |     pub const fn user() -> Self {
+   |                  ^^^^
+...
+33 |     pub const fn service() -> Self {
+   |                  ^^^^^^^
+...
+37 |     pub const fn system() -> Self {
+   |                  ^^^^^^
+...
+41 |     pub fn is_privileged(&self) -> bool {
+   |            ^^^^^^^^^^^^^
+...
+45 |     pub fn is_root(&self) -> bool {
+   |            ^^^^^^^
+
+warning: field `supplementary_groups` is never read
+  --> Kernel\src\security\identity.rs:54:9
+   |
+51 | pub struct Credentials {
+   |            ----------- field in this struct
+...
+54 |     pub supplementary_groups: Vec<u64>,
+   |         ^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `Credentials` has derived impls for the traits `Clone` and `Debug`, but these are intentionally ignored during dead code analysis
+
+warning: associated items `service`, `is_root`, and `inherit_from` are never used
+  --> Kernel\src\security\identity.rs:77:18
+   |
+58 | impl Credentials {
+   | ---------------- associated items in this implementation
+...
+77 |     pub const fn service() -> Self {
+   |                  ^^^^^^^
+...
+90 |     pub fn is_root(&self) -> bool {
+   |            ^^^^^^^
+...
+94 |     pub fn inherit_from(parent: &Credentials) -> Self {
+   |            ^^^^^^^^^^^^
+
+warning: field `initialized` is never read
+   --> Kernel\src\security\identity.rs:106:9
+    |
+105 | pub struct IdentityDb {
+    |            ---------- field in this struct
+106 |     pub initialized: bool,
+    |         ^^^^^^^^^^^
+    |
+    = note: `IdentityDb` has derived impls for the traits `Clone` and `Debug`, but these are intentionally ignored during dead code analysis
+
+warning: methods `validate_uid` and `validate_gid` are never used
+   --> Kernel\src\security\identity.rs:114:12
+    |
+109 | impl IdentityDb {
+    | --------------- methods in this implementation
+...
+114 |     pub fn validate_uid(&self, uid: u64) -> bool {
+    |            ^^^^^^^^^^^^
+...
+118 |     pub fn validate_gid(&self, gid: u64) -> bool {
+    |            ^^^^^^^^^^^^
+
+warning: variants `File`, `Directory`, `Process`, `Console`, `Device`, and `Ipc` are never constructed
+  --> Kernel\src\security\authz.rs:8:5
+   |
+ 7 | pub enum ResourceType {
+   |          ------------ variants in this enum
+ 8 |     File,
+   |     ^^^^
+ 9 |     Directory,
+   |     ^^^^^^^^^
+10 |     Process,
+   |     ^^^^^^^
+11 |     Console,
+   |     ^^^^^^^
+12 |     Device,
+   |     ^^^^^^
+13 |     Ipc,
+   |     ^^^
+   |
+   = note: `ResourceType` has derived impls for the traits `Clone` and `Debug`, but these are intentionally ignored during dead code analysis
+
+warning: field `protected` is never read
+  --> Kernel\src\security\authz.rs:24:9
+   |
+19 | pub struct Resource {
+   |            -------- field in this struct
+...
+24 |     pub protected: bool,
+   |         ^^^^^^^^^
+   |
+   = note: `Resource` has derived impls for the traits `Clone` and `Debug`, but these are intentionally ignored during dead code analysis
+
+warning: variants `Read` and `Execute` are never constructed
+  --> Kernel\src\security\authz.rs:29:5
+   |
+28 | pub enum AccessMode {
+   |          ---------- variants in this enum
+29 |     Read,
+   |     ^^^^
+30 |     Write,
+31 |     Execute,
+   |     ^^^^^^^
+   |
+   = note: `AccessMode` has derived impls for the traits `Clone` and `Debug`, but these are intentionally ignored during dead code analysis
+
+warning: function `check_file_access` is never used
+   --> Kernel\src\security\authz.rs:120:8
+    |
+120 | pub fn check_file_access(creds: &Credentials, owner_uid: u64, owner_gid: u64, perms: &Permissions, access: Access) -> bool {
+    |        ^^^^^^^^^^^^^^^^^
+
+warning: multiple variants are never constructed
+  --> Kernel\src\security\error.rs:5:5
+   |
+ 4 | pub enum SecurityError {
+   |          ------------- variants in this enum
+ 5 |     InvalidIdentity,
+   |     ^^^^^^^^^^^^^^^
+ 6 |     InvalidResource,
+ 7 |     InvalidPermission,
+   |     ^^^^^^^^^^^^^^^^^
+ 8 |     PermissionDenied,
+ 9 |     OperationNotSupported,
+   |     ^^^^^^^^^^^^^^^^^^^^^
+10 |     NotOwner,
+   |     ^^^^^^^^
+11 |     InsufficientPrivilege,
+   |     ^^^^^^^^^^^^^^^^^^^^^
+12 |     ResourceUnavailable,
+   |     ^^^^^^^^^^^^^^^^^^^
+13 |     BadCredential,
+   |     ^^^^^^^^^^^^^
+   |
+   = note: `SecurityError` has derived impls for the traits `Clone` and `Debug`, but these are intentionally ignored during dead code analysis
+
+warning: methods `as_u64` and `description` are never used
+  --> Kernel\src\security\error.rs:17:12
+   |
+16 | impl SecurityError {
+   | ------------------ methods in this implementation
+17 |     pub fn as_u64(&self) -> u64 {
+   |            ^^^^^^
+...
+31 |     pub fn description(&self) -> &'static str {
+   |            ^^^^^^^^^^^
+
+warning: constant `MAX_PACKET_SIZE` is never used
+ --> Kernel\src\net\buffer.rs:5:11
+  |
+5 | pub const MAX_PACKET_SIZE: usize = 1518;
+  |           ^^^^^^^^^^^^^^^
+
+warning: constant `PACKET_HEADROOM` is never used
+ --> Kernel\src\net\buffer.rs:6:11
+  |
+6 | pub const PACKET_HEADROOM: usize = 16;
+  |           ^^^^^^^^^^^^^^^
+
+warning: constant `MAX_RX_QUEUE` is never used
+ --> Kernel\src\net\buffer.rs:7:11
+  |
+7 | pub const MAX_RX_QUEUE: usize = 256;
+  |           ^^^^^^^^^^^^
+
+warning: constant `MAX_TX_QUEUE` is never used
+ --> Kernel\src\net\buffer.rs:8:11
+  |
+8 | pub const MAX_TX_QUEUE: usize = 256;
+  |           ^^^^^^^^^^^^
+
+warning: enum `PacketError` is never used
+  --> Kernel\src\net\buffer.rs:11:10
+   |
+11 | pub enum PacketError {
+   |          ^^^^^^^^^^^
+
+warning: struct `PacketBuffer` is never constructed
+  --> Kernel\src\net\buffer.rs:22:12
+   |
+22 | pub struct PacketBuffer {
+   |            ^^^^^^^^^^^^
+
+warning: multiple associated items are never used
+   --> Kernel\src\net\buffer.rs:31:12
+    |
+ 30 | impl PacketBuffer {
+    | ----------------- associated items in this implementation
+ 31 |     pub fn new() -> Self {
+    |            ^^^
+...
+ 43 |     pub fn with_capacity(cap: usize) -> Self {
+    |            ^^^^^^^^^^^^^
+...
+ 55 |     pub fn capacity(&self) -> usize {
+    |            ^^^^^^^^
+...
+ 59 |     pub fn len(&self) -> usize {
+    |            ^^^
+...
+ 63 |     pub fn is_empty(&self) -> bool {
+    |            ^^^^^^^^
+...
+ 67 |     pub fn push(&mut self, bytes: &[u8]) -> Result<(), PacketError> {
+    |            ^^^^
+...
+ 83 |     pub fn data(&self) -> &[u8] {
+    |            ^^^^
+...
+ 91 |     pub fn data_mut(&mut self) -> &mut [u8] {
+    |            ^^^^^^^^
+...
+ 96 |     pub fn take(&mut self) -> Option<PacketBuffer> {
+    |            ^^^^
+...
+110 |     pub fn release(&mut self) -> Result<(), PacketError> {
+    |            ^^^^^^^
+
+warning: struct `MacAddress` is never constructed
+ --> Kernel\src\net\device.rs:6:12
+  |
+6 | pub struct MacAddress(pub [u8; 6]);
+  |            ^^^^^^^^^^
+
+warning: associated items `broadcast`, `zero`, and `to_string` are never used
+  --> Kernel\src\net\device.rs:9:12
+   |
+ 8 | impl MacAddress {
+   | --------------- associated items in this implementation
+ 9 |     pub fn broadcast() -> Self {
+   |            ^^^^^^^^^
+...
+13 |     pub fn zero() -> Self {
+   |            ^^^^
+...
+17 |     pub fn to_string(&self) -> [char; 17] {
+   |            ^^^^^^^^^
+
+warning: enum `NetError` is never used
+  --> Kernel\src\net\device.rs:23:10
+   |
+23 | pub enum NetError {
+   |          ^^^^^^^^
+
+warning: enum `LinkState` is never used
+  --> Kernel\src\net\device.rs:37:10
+   |
+37 | pub enum LinkState {
+   |          ^^^^^^^^^
+
+warning: trait `NetworkDevice` is never used
+  --> Kernel\src\net\device.rs:42:11
+   |
+42 | pub trait NetworkDevice {
+   |           ^^^^^^^^^^^^^
+
+warning: struct `FakeNetDevice` is never constructed
+  --> Kernel\src\net\device.rs:55:12
+   |
+55 | pub struct FakeNetDevice {
+   |            ^^^^^^^^^^^^^
+
+warning: associated items `new`, `inject_frame`, and `tx_captured` are never used
+  --> Kernel\src\net\device.rs:63:12
+   |
+62 | impl FakeNetDevice {
+   | ------------------ associated items in this implementation
+63 |     pub fn new() -> Self {
+   |            ^^^
+...
+72 |     pub fn inject_frame(&mut self, frame: Vec<u8>) {
+   |            ^^^^^^^^^^^^
+...
+76 |     pub fn tx_captured(&self) -> &[Vec<u8>] {
+   |            ^^^^^^^^^^^
+
+warning: struct `VirtioNetDevice` is never constructed
+ --> Kernel\src\net\virtio_net.rs:5:12
+  |
+5 | pub struct VirtioNetDevice {
+  |            ^^^^^^^^^^^^^^^
+
+warning: associated function `new` is never used
+  --> Kernel\src\net\virtio_net.rs:11:12
+   |
+10 | impl VirtioNetDevice {
+   | -------------------- associated function in this implementation
+11 |     pub fn new() -> Self {
+   |            ^^^
+
+warning: constant `ETHERTYPE_IP` is never used
+ --> Kernel\src\net\ethernet.rs:5:11
+  |
+5 | pub const ETHERTYPE_IP: u16 = 0x0800;
+  |           ^^^^^^^^^^^^
+
+warning: constant `ETHERTYPE_ARP` is never used
+ --> Kernel\src\net\ethernet.rs:6:11
+  |
+6 | pub const ETHERTYPE_ARP: u16 = 0x0806;
+  |           ^^^^^^^^^^^^^
+
+warning: struct `EthernetFrame` is never constructed
+ --> Kernel\src\net\ethernet.rs:9:12
+  |
+9 | pub struct EthernetFrame {
+  |            ^^^^^^^^^^^^^
+
+warning: function `parse_frame` is never used
+  --> Kernel\src\net\ethernet.rs:16:8
+   |
+16 | pub fn parse_frame(data: &[u8]) -> Option<EthernetFrame> {
+   |        ^^^^^^^^^^^
+
+warning: function `build_frame` is never used
+  --> Kernel\src\net\ethernet.rs:37:8
+   |
+37 | pub fn build_frame(dst: MacAddress, src: MacAddress, ethertype: u16, payload: &[u8]) -> alloc::vec::Vec<u8> {
+   |        ^^^^^^^^^^^
+
+warning: constant `ARP_HTYPE_ETHERNET` is never used
+ --> Kernel\src\net\arp.rs:6:11
+  |
+6 | pub const ARP_HTYPE_ETHERNET: u16 = 1;
+  |           ^^^^^^^^^^^^^^^^^^
+
+warning: constant `ARP_PTYPE_IP` is never used
+ --> Kernel\src\net\arp.rs:7:11
+  |
+7 | pub const ARP_PTYPE_IP: u16 = 0x0800;
+  |           ^^^^^^^^^^^^
+
+warning: constant `ARP_HLEN_ETH` is never used
+ --> Kernel\src\net\arp.rs:8:11
+  |
+8 | pub const ARP_HLEN_ETH: u8 = 6;
+  |           ^^^^^^^^^^^^
+
+warning: constant `ARP_PLEN_IP` is never used
+ --> Kernel\src\net\arp.rs:9:11
+  |
+9 | pub const ARP_PLEN_IP: u8 = 4;
+  |           ^^^^^^^^^^^
+
+warning: constant `ARP_OP_REQUEST` is never used
+  --> Kernel\src\net\arp.rs:10:11
+   |
+10 | pub const ARP_OP_REQUEST: u16 = 1;
+   |           ^^^^^^^^^^^^^^
+
+warning: constant `ARP_OP_REPLY` is never used
+  --> Kernel\src\net\arp.rs:11:11
+   |
+11 | pub const ARP_OP_REPLY: u16 = 2;
+   |           ^^^^^^^^^^^^
+
+warning: struct `ArpEntry` is never constructed
+  --> Kernel\src\net\arp.rs:14:12
+   |
+14 | pub struct ArpEntry {
+   |            ^^^^^^^^
+
+warning: struct `ArpPacket` is never constructed
+  --> Kernel\src\net\arp.rs:20:12
+   |
+20 | pub struct ArpPacket {
+   |            ^^^^^^^^^
+
+warning: function `parse_arp` is never used
+  --> Kernel\src\net\arp.rs:32:8
+   |
+32 | pub fn parse_arp(data: &[u8]) -> Option<ArpPacket> {
+   |        ^^^^^^^^^
+
+warning: function `build_arp_reply` is never used
+  --> Kernel\src\net\arp.rs:65:8
+   |
+65 | pub fn build_arp_reply(sha: MacAddress, spa: [u8; 4], tha: MacAddress, tpa: [u8; 4]) -> alloc::vec::Vec<u8> {
+   |        ^^^^^^^^^^^^^^^
+
+warning: struct `ArpCache` is never constructed
+  --> Kernel\src\net\arp.rs:82:12
+   |
+82 | pub struct ArpCache {
+   |            ^^^^^^^^
+
+warning: associated items `new`, `insert`, `lookup`, and `len` are never used
+   --> Kernel\src\net\arp.rs:88:12
+    |
+ 87 | impl ArpCache {
+    | ------------- associated items in this implementation
+ 88 |     pub fn new(max_entries: usize) -> Self {
+    |            ^^^
+...
+ 95 |     pub fn insert(&mut self, ip: [u8; 4], mac: MacAddress) {
+    |            ^^^^^^
+...
+104 |     pub fn lookup(&self, ip: [u8; 4]) -> Option<MacAddress> {
+    |            ^^^^^^
+...
+108 |     pub fn len(&self) -> usize {
+    |            ^^^
+
+warning: function `ip_to_u32` is never used
+   --> Kernel\src\net\arp.rs:113:4
+    |
+113 | fn ip_to_u32(ip: [u8; 4]) -> u32 {
+    |    ^^^^^^^^^
+
+warning: struct `Ipv4Packet` is never constructed
+ --> Kernel\src\net\ipv4.rs:4:12
+  |
+4 | pub struct Ipv4Packet {
+  |            ^^^^^^^^^^
+
+warning: constant `IP_PROTO_ICMP` is never used
+  --> Kernel\src\net\ipv4.rs:11:11
+   |
+11 | pub const IP_PROTO_ICMP: u8 = 1;
+   |           ^^^^^^^^^^^^^
+
+warning: constant `IP_PROTO_TCP` is never used
+  --> Kernel\src\net\ipv4.rs:12:11
+   |
+12 | pub const IP_PROTO_TCP: u8 = 6;
+   |           ^^^^^^^^^^^^
+
+warning: constant `IP_PROTO_UDP` is never used
+  --> Kernel\src\net\ipv4.rs:13:11
+   |
+13 | pub const IP_PROTO_UDP: u8 = 17;
+   |           ^^^^^^^^^^^^
+
+warning: function `checksum` is never used
+  --> Kernel\src\net\ipv4.rs:15:8
+   |
+15 | pub fn checksum(data: &[u8]) -> u16 {
+   |        ^^^^^^^^
+
+warning: function `parse_ipv4` is never used
+  --> Kernel\src\net\ipv4.rs:31:8
+   |
+31 | pub fn parse_ipv4(data: &[u8]) -> Option<Ipv4Packet> {
+   |        ^^^^^^^^^^
+
+warning: struct `IcmpPacket` is never constructed
+ --> Kernel\src\net\icmp.rs:4:12
+  |
+4 | pub struct IcmpPacket {
+  |            ^^^^^^^^^^
+
+warning: function `parse_icmp` is never used
+  --> Kernel\src\net\icmp.rs:11:8
+   |
+11 | pub fn parse_icmp(data: &[u8]) -> Option<IcmpPacket> {
+   |        ^^^^^^^^^^
+
+warning: function `build_echo_reply` is never used
+  --> Kernel\src\net\icmp.rs:24:8
+   |
+24 | pub fn build_echo_reply(identifier: u16, seq: u16, payload: &[u8]) -> alloc::vec::Vec<u8> {
+   |        ^^^^^^^^^^^^^^^^
+
+warning: constant `ICMP_ECHO_REQUEST` is never used
+  --> Kernel\src\net\icmp.rs:41:11
+   |
+41 | pub const ICMP_ECHO_REQUEST: u8 = 8;
+   |           ^^^^^^^^^^^^^^^^^
+
+warning: constant `ICMP_ECHO_REPLY` is never used
+  --> Kernel\src\net\icmp.rs:42:11
+   |
+42 | pub const ICMP_ECHO_REPLY: u8 = 0;
+   |           ^^^^^^^^^^^^^^^
+
+warning: struct `UdpPacket` is never constructed
+ --> Kernel\src\net\udp.rs:4:12
+  |
+4 | pub struct UdpPacket {
+  |            ^^^^^^^^^
+
+warning: function `parse_udp` is never used
+  --> Kernel\src\net\udp.rs:12:8
+   |
+12 | pub fn parse_udp(data: &[u8]) -> Option<UdpPacket> {
+   |        ^^^^^^^^^
+
+warning: function `build_udp` is never used
+  --> Kernel\src\net\udp.rs:27:8
+   |
+27 | pub fn build_udp(src_port: u16, dst_port: u16, data: &[u8]) -> alloc::vec::Vec<u8> {
+   |        ^^^^^^^^^
+
+warning: enum `TcpState` is never used
+ --> Kernel\src\net\tcp.rs:6:10
+  |
+6 | pub enum TcpState {
+  |          ^^^^^^^^
+
+warning: struct `TcpConnection` is never constructed
+  --> Kernel\src\net\tcp.rs:21:12
+   |
+21 | pub struct TcpConnection {
+   |            ^^^^^^^^^^^^^
+
+warning: struct `TcpManager` is never constructed
+  --> Kernel\src\net\tcp.rs:31:12
+   |
+31 | pub struct TcpManager {
+   |            ^^^^^^^^^^
+
+warning: associated items `new`, `listen`, and `accept` are never used
+  --> Kernel\src\net\tcp.rs:37:12
+   |
+36 | impl TcpManager {
+   | --------------- associated items in this implementation
+37 |     pub fn new() -> Self {
+   |            ^^^
+...
+44 |     pub fn listen(&mut self, _port: u16) {
+   |            ^^^^^^
+...
+48 |     pub fn accept(&mut self) -> Option<TcpConnection> {
+   |            ^^^^^^
+
+warning: enum `NetPerm` is never used
+ --> Kernel\src\net\perm.rs:6:10
+  |
+6 | pub enum NetPerm {
+  |          ^^^^^^^
+
+warning: function `check_net_perm` is never used
+  --> Kernel\src\net\perm.rs:14:8
+   |
+14 | pub fn check_net_perm(creds: &Credentials, perm: NetPerm) -> bool {
+   |        ^^^^^^^^^^^^^^
+
+warning: constant `PRIVILEGED_PORT_MAX` is never used
+  --> Kernel\src\net\perm.rs:27:11
+   |
+27 | pub const PRIVILEGED_PORT_MAX: u16 = 1024;
+   |           ^^^^^^^^^^^^^^^^^^^
+
+warning: function `is_privileged_port` is never used
+  --> Kernel\src\net\perm.rs:28:8
+   |
+28 | pub fn is_privileged_port(port: u16) -> bool {
+   |        ^^^^^^^^^^^^^^^^^^
+
+warning: struct `EchoServer` is never constructed
+ --> Kernel\src\net\server.rs:3:12
+  |
+3 | pub struct EchoServer {
+  |            ^^^^^^^^^^
+
+warning: associated items `new`, `start`, `stop`, `is_running`, and `port` are never used
+  --> Kernel\src\net\server.rs:9:12
+   |
+ 8 | impl EchoServer {
+   | --------------- associated items in this implementation
+ 9 |     pub fn new(port: u16) -> Self {
+   |            ^^^
+...
+16 |     pub fn start(&mut self) {
+   |            ^^^^^
+...
+23 |     pub fn stop(&mut self) {
+   |            ^^^^
+...
+27 |     pub fn is_running(&self) -> bool {
+   |            ^^^^^^^^^^
+...
+31 |     pub fn port(&self) -> u16 {
+   |            ^^^^
+
+warning: struct `NetworkConfig` is never constructed
+ --> Kernel\src\net\service.rs:4:12
+  |
+4 | pub struct NetworkConfig {
+  |            ^^^^^^^^^^^^^
+
+warning: function `log_event` is never used
+  --> Kernel\src\net\service.rs:31:8
+   |
+31 | pub fn log_event(event: &str) {
+   |        ^^^^^^^^^
+
+warning: function `write_byte` is never used
+  --> Kernel\src\serial.rs:34:15
+   |
+34 | pub unsafe fn write_byte(byte: u8) {
+   |               ^^^^^^^^^^
+
+warning: function `line_status` is never used
+   --> Kernel\src\serial.rs:100:8
+    |
+100 | pub fn line_status() -> u8 {
+    |        ^^^^^^^^^^^
+
+warning: function `is_mounted` is never used
+   --> Kernel\src\storage.rs:124:8
+    |
+124 | pub fn is_mounted() -> bool {
+    |        ^^^^^^^^^^
+
+warning: function `file_count` is never used
+   --> Kernel\src\storage.rs:133:8
+    |
+133 | pub fn file_count() -> usize {
+    |        ^^^^^^^^^^
+
+warning: function `is_user_address` is never used
+  --> Kernel\src\user\address.rs:74:14
+   |
+74 | pub const fn is_user_address(address: u64) -> bool {
+   |              ^^^^^^^^^^^^^^^
+
+warning: method `end` is never used
+   --> Kernel\src\user\address.rs:127:18
+    |
+107 | impl UserRegion {
+    | --------------- method in this implementation
+...
+127 |     pub const fn end(&self) -> u64 {
+    |                  ^^^
+
+warning: associated items `from_words`, `is_empty`, and `get` are never used
+  --> Kernel\src\user\argv.rs:58:12
+   |
+39 | impl Arguments {
+   | -------------- associated items in this implementation
+...
+58 |     pub fn from_words(words: &[&str]) -> Self {
+   |            ^^^^^^^^^^
+...
+75 |     pub fn is_empty(&self) -> bool {
+   |            ^^^^^^^^
+...
+80 |     pub fn get(&self, index: usize) -> Option<&str> {
+   |            ^^^
+
+warning: methods `image` and `arguments` are never used
+   --> Kernel\src\user\exec.rs:97:12
+    |
+ 95 | impl Prepared {
+    | ------------- methods in this implementation
+ 96 |     /// The image of the program.
+ 97 |     pub fn image(&self) -> &[u8] {
+    |            ^^^^^
+...
+102 |     pub fn arguments(&self) -> &Arguments {
+    |            ^^^^^^^^^
+
+warning: function `run_program` is never used
+   --> Kernel\src\user\exec.rs:162:8
+    |
+162 | pub fn run_program(
+    |        ^^^^^^^^^^^
+
+warning: function `run_program_for_exit_code` is never used
+   --> Kernel\src\user\exec.rs:175:8
+    |
+175 | pub fn run_program_for_exit_code(
+    |        ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: method `description` is never used
+  --> Kernel\src\user\image.rs:63:18
+   |
+61 | impl ImageError {
+   | --------------- method in this implementation
+62 |     /// A short description of the error, used in the serial diagnostics.
+63 |     pub const fn description(&self) -> &'static str {
+   |                  ^^^^^^^^^^^
+
+warning: function `page_count` is never used
+  --> Kernel\src\user\pointer.rs:73:8
+   |
+73 | pub fn page_count(address: u64, length: u64) -> usize {
+   |        ^^^^^^^^^^
+
+warning: constant `LINE_BUFFER_SIZE` is never used
+  --> Kernel\src\user\programs\shell.rs:47:11
+   |
+47 | pub const LINE_BUFFER_SIZE: usize = 1024;
+   |           ^^^^^^^^^^^^^^^^
+
+warning: constant `DIRENT_BUFFER_SIZE` is never used
+  --> Kernel\src\user\programs\shell.rs:50:11
+   |
+50 | pub const DIRENT_BUFFER_SIZE: usize = 2048;
+   |           ^^^^^^^^^^^^^^^^^^
+
+warning: constant `FILE_BUFFER_SIZE` is never used
+  --> Kernel\src\user\programs\shell.rs:53:11
+   |
+53 | pub const FILE_BUFFER_SIZE: usize = 512;
+   |           ^^^^^^^^^^^^^^^^
+
+warning: constant `NUMBER_BUFFER_SIZE` is never used
+  --> Kernel\src\user\programs\shell.rs:56:11
+   |
+56 | pub const NUMBER_BUFFER_SIZE: usize = 32;
+   |           ^^^^^^^^^^^^^^^^^^
+
+warning: function `syscall_count` is never used
+   --> Kernel\src\user\session.rs:358:8
+    |
+358 | pub fn syscall_count() -> u64 {
+    |        ^^^^^^^^^^^^^
+
+warning: function `invalid_argument` is never used
+   --> Kernel\src\user\syscall.rs:638:4
+    |
+638 | fn invalid_argument(call: &str, reason: &str) -> ! {
+    |    ^^^^^^^^^^^^^^^^
+
+warning: function `describe_failure` is never used
+   --> Kernel\src\user\syscall.rs:820:8
+    |
+820 | pub fn describe_failure(value: u64) -> &'static str {
+    |        ^^^^^^^^^^^^^^^^
+
+warning: function `refused_call` is never used
+   --> Kernel\src\user\syscall.rs:841:8
+    |
+841 | pub fn refused_call(call: &str) -> ! {
+    |        ^^^^^^^^^^^^
+
+warning: `kernel` (bin "kernel") generated 132 warnings (1 duplicate)
+   Compiling os v0.1.0 (C:\Users\josep\Desktop\Elvaris\os)
+warning: `kernel` (lib) generated 1 warning (1 duplicate)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.12s
