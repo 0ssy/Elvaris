@@ -2,14 +2,14 @@
 
 #[cfg(test)]
 mod tests {
-    use kernel::net::buffer::{PacketBuffer, PacketError, MAX_PACKET_SIZE};
+    use kernel::net::buffer::{PacketBuffer, PacketError};
     use kernel::net::ethernet::parse_frame;
     use kernel::net::arp::ArpCache;
     use kernel::net::MacAddress;
 
     #[test]
     fn packet_buffer_basic() {
-        let mut buf = PacketBuffer::new();
+        let mut buf = PacketBuffer::new().unwrap();
         assert_eq!(buf.len(), 0);
         assert!(buf.push(&[1, 2, 3]).is_ok());
         assert_eq!(buf.len(), 3);
@@ -17,7 +17,7 @@ mod tests {
 
     #[test]
     fn packet_buffer_too_large() {
-        let mut buf = PacketBuffer::with_capacity(10);
+        let mut buf = PacketBuffer::with_capacity(10).unwrap();
         let data = [0u8; 20];
         assert_eq!(buf.push(&data), Err(PacketError::TooLarge));
     }

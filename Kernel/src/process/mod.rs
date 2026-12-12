@@ -1,24 +1,20 @@
 //! Process table and run loop.
 //!
-//! # The model of this milestone
-//!
-//! The kernel owns one address space and one user window, so only one program
-//! runs at a time. A program that starts another one blocks in the system
-//! call until the program it started ends. The table of the processes is
-//! therefore a record of what ran, not a scheduler.
-//!
-//! The table gives every program an identifier, remembers the program it
-//! came from, and remembers how it ended. The shell reports the table, so
-//! the state of the machine is visible from the outside.
+//! Each process owns its lifecycle state and, once prepared, a saved x86-64
+//! interrupt context and private address space. The scheduler coordinates
+//! runnable contexts; a parent waiting for a child is resumed with that
+//! child's result after the child exits.
 
 #![allow(dead_code)]
 
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
-use spin::Mutex;
+use core::ops::{Deref, DerefMut};
+use spin::{Mutex, MutexGuard};
 
 use crate::fs::FileSystem;
-use crate::process::process::{Process, ProcessId};
+use crate::process::process::{ExecutionContext, Process, ProcessId, MAX_RESOURCES};
 use crate::serial;
 
 pub use crate::process::process::{
@@ -49,17 +45,20 @@ impl ProcessTable {
     }
 
     /// Take the identifier of the next process.
-    pub fn allocate_pid(&mut self) -> ProcessId {
+    pub fn allocate_pid(&mut self) -> Option<ProcessId> {
+        let next_pid = self.next_pid.checked_add(1)?;
         let id = ProcessId(self.next_pid);
-        self.next_pid += 1;
-        id
+        self.next_pid = next_pid;
+        Some(id)
     }
 
     /// Add a process to the table.
-    pub fn spawn(&mut self, process: Process) {
-        if self.processes.len() < MAX_PROCESSES {
-            self.processes.push(process);
+    pub fn spawn(&mut self, process: Process) -> bool {
+        if self.processes.len() >= MAX_PROCESSES {
+            return false;
         }
+        self.processes.push(process);
+        true
     }
 
     /// The process with that identifier.
@@ -82,16 +81,6 @@ impl ProcessTable {
         self.processes.iter_mut().find(|p| p.id == pid && p.state != ProcessState::Reaped)
     }
 
-    /// Mark process as reaped.
-    pub fn reap(&mut self, pid: ProcessId) -> bool {
-        if let Some(process) = self.processes.iter_mut().find(|p| p.id == pid) {
-            if process.state == ProcessState::Exited || process.state == ProcessState::Faulted {
-                process.state = ProcessState::Reaped;
-                return true;
-            }
-        }
-        false
-    }
 }
 
 impl Default for ProcessTable {
@@ -101,28 +90,129 @@ impl Default for ProcessTable {
 }
 
 /// The process table of the machine.
-static TABLE: Mutex<ProcessTable> = Mutex::new(ProcessTable::new());
+struct ProcessTableMutex(Mutex<ProcessTable>);
 
-/// The identifier of the process that runs at the moment.
-static RUNNING: Mutex<Option<ProcessId>> = Mutex::new(None);
+struct ProcessTableGuard<'a> {
+    guard: Option<MutexGuard<'a, ProcessTable>>,
+    interrupts_enabled: bool,
+}
+
+impl Deref for ProcessTableGuard<'_> {
+    type Target = ProcessTable;
+
+    fn deref(&self) -> &Self::Target {
+        self.guard.as_deref().expect("process table guard released")
+    }
+}
+
+impl DerefMut for ProcessTableGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard.as_deref_mut().expect("process table guard released")
+    }
+}
+
+impl Drop for ProcessTableGuard<'_> {
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        #[cfg(target_os = "none")]
+        crate::cpu::restore_interrupts(self.interrupts_enabled);
+    }
+}
+
+impl ProcessTableMutex {
+    const fn new(table: ProcessTable) -> Self {
+        Self(Mutex::new(table))
+    }
+
+    fn lock(&self) -> ProcessTableGuard<'_> {
+        // A local timer must not re-enter this lock while it is held. Nested
+        // guards restore the interrupt-enable state they observed.
+        #[cfg(target_os = "none")]
+        let interrupts_enabled = crate::cpu::disable_interrupts();
+        #[cfg(not(target_os = "none"))]
+        let interrupts_enabled = false;
+        let guard = self.0.lock();
+        ProcessTableGuard {
+            guard: Some(guard),
+            interrupts_enabled,
+        }
+    }
+}
+
+static TABLE: ProcessTableMutex = ProcessTableMutex::new(ProcessTable::new());
+static REAP_LOCK: Mutex<()> = Mutex::new(());
+static DEFERRED_CONTEXTS: Mutex<
+    [Option<Arc<spin::Mutex<crate::process::process::ExecutionContext>>>; MAX_PROCESSES],
+> =
+    Mutex::new([const { None }; MAX_PROCESSES]);
 
 /// Register a program and return the identifier of its process.
-pub fn register(name: &str, parent: Option<ProcessId>, entry: u64) -> ProcessId {
-    register_with_identity(name, parent, entry, Process::kernel_identity())
+pub fn register(name: &str, parent: Option<ProcessId>, entry: u64) -> Option<ProcessId> {
+    register_result(name, parent, entry).ok()
 }
 
 /// Register a program with specific identity
-pub fn register_with_identity(name: &str, parent: Option<ProcessId>, entry: u64, security: SecurityIdentity) -> ProcessId {
+pub fn register_with_identity(
+    name: &str,
+    parent: Option<ProcessId>,
+    entry: u64,
+    security: SecurityIdentity,
+) -> Option<ProcessId> {
+    try_register_with_identity(name, parent, entry, security).ok()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessRegistrationError {
+    Capacity,
+    PidExhausted,
+}
+
+pub fn register_result(
+    name: &str,
+    parent: Option<ProcessId>,
+    entry: u64,
+) -> Result<ProcessId, ProcessRegistrationError> {
+    register_process(name, parent, entry, None)
+}
+
+pub fn try_register_with_identity(
+    name: &str,
+    parent: Option<ProcessId>,
+    entry: u64,
+    security: SecurityIdentity,
+) -> Result<ProcessId, ProcessRegistrationError> {
+    register_process(name, parent, entry, Some(security))
+}
+
+fn register_process(
+    name: &str,
+    parent: Option<ProcessId>,
+    entry: u64,
+    security: Option<SecurityIdentity>,
+) -> Result<ProcessId, ProcessRegistrationError> {
     let mut table = TABLE.lock();
-    let id = table.allocate_pid();
+    if table.count() >= MAX_PROCESSES {
+        return Err(ProcessRegistrationError::Capacity);
+    }
+    let id = table
+        .allocate_pid()
+        .ok_or(ProcessRegistrationError::PidExhausted)?;
+    let security = security.unwrap_or_else(|| {
+        parent
+            .and_then(|parent| table.find(parent).map(|process| process.security.clone()))
+            .unwrap_or_else(Process::kernel_identity)
+    });
     let process = Process {
         id,
         name: String::from(name),
         parent,
+        wait_target: None,
+        wake_result: None,
         security,
         state: ProcessState::Created,
         status: ExitStatus::Pending,
         address_space: crate::process::process::AddressSpace::new(0),
+        execution_context: None,
         thread: crate::process::process::UserThread {
             id: id.0,
             state: crate::process::process::UserThreadState::Runnable,
@@ -133,71 +223,290 @@ pub fn register_with_identity(name: &str, parent: Option<ProcessId>, entry: u64,
         interrupt_stack: 0,
         frames_owned: 0,
         syscalls: 0,
+        started_at_tick: crate::cpu::timer::timer_ticks(),
+        cpu_ticks: 0,
     };
-    table.spawn(process);
-    id
+    if table.spawn(process) {
+        Ok(id)
+    } else {
+        Err(ProcessRegistrationError::Capacity)
+    }
+}
+
+/// Install the first x86-64 user context for a process.
+pub fn install_execution_context(
+    pid: ProcessId,
+    frame: crate::cpu::vectors::InterruptFrame,
+    address_space_root: u64,
+) -> bool {
+    if address_space_root == 0 || address_space_root & 0xFFF != 0 {
+        return false;
+    }
+
+    let mut table = TABLE.lock();
+    let Some(process) = table.get_mut(pid) else {
+        return false;
+    };
+    if process.execution_context.is_some()
+        || !matches!(process.state, ProcessState::Created | ProcessState::Running)
+    {
+        return false;
+    }
+
+    let context = ExecutionContext::new(frame, address_space_root, frame.rsp);
+    process.interrupt_stack = context.kernel_stack_top();
+    process.address_space.pml4_phys = address_space_root;
+    process.execution_context = Some(Arc::new(spin::Mutex::new(context)));
+    true
+}
+
+/// Transfer address-space ownership to a process before it becomes Ready.
+pub fn install_address_space(
+    pid: ProcessId,
+    address_space: crate::process::process::AddressSpace,
+) -> Result<(), crate::process::process::AddressSpace> {
+    let mut table = TABLE.lock();
+    let Some(process) = table.get_mut(pid) else {
+        return Err(address_space);
+    };
+    if process.state != ProcessState::Created || process.address_space.pml4_phys != 0 {
+        return Err(address_space);
+    }
+    process.frames_owned = address_space.owned_frames_count as u64;
+    process.address_space = address_space;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessResourceError {
+    ProcessNotFound,
+    HandleLimit,
+    HandleNotOwned,
+}
+
+pub fn add_open_handle(pid: ProcessId, handle: u32) -> Result<(), ProcessResourceError> {
+    let mut table = TABLE.lock();
+    let process = table
+        .get_mut(pid)
+        .ok_or(ProcessResourceError::ProcessNotFound)?;
+    if process.resources.add_handle(handle) {
+        Ok(())
+    } else {
+        Err(ProcessResourceError::HandleLimit)
+    }
+}
+
+pub fn remove_open_handle(pid: ProcessId, handle: u32) -> Result<(), ProcessResourceError> {
+    let mut table = TABLE.lock();
+    let process = table
+        .get_mut(pid)
+        .ok_or(ProcessResourceError::ProcessNotFound)?;
+    if process.resources.remove_handle(handle) {
+        Ok(())
+    } else {
+        Err(ProcessResourceError::HandleNotOwned)
+    }
+}
+
+pub fn owns_open_handle(pid: ProcessId, handle: u32) -> bool {
+    TABLE
+        .lock()
+        .get(pid)
+        .is_some_and(|process| process.resources.contains_handle(handle))
+}
+
+/// Save a process's complete interrupt return frame.
+pub fn save_execution_frame(pid: ProcessId, frame: &crate::cpu::vectors::InterruptFrame) -> bool {
+    let mut table = TABLE.lock();
+    let Some(context) = table
+        .get_mut(pid)
+        .and_then(|process| process.execution_context.as_mut())
+    else {
+        return false;
+    };
+    context.lock().save_frame(frame);
+    true
+}
+
+/// Return the stable saved-frame address for a process.
+///
+/// The pointer remains valid until that process's context is removed. Callers
+/// must not retain it across process reaping.
+pub fn execution_frame_ptr(pid: ProcessId) -> Option<*mut crate::cpu::vectors::InterruptFrame> {
+    let mut table = TABLE.lock();
+    table
+        .get_mut(pid)?
+        .execution_context
+        .as_mut()
+        .map(|context| context.lock().frame_ptr())
+}
+
+/// Address-space root and kernel-entry stack top for a process context.
+pub fn execution_context_layout(pid: ProcessId) -> Option<(u64, u64)> {
+    let table = TABLE.lock();
+    let context = table.get(pid)?.execution_context.as_ref()?;
+    let context = context.lock();
+    Some((context.address_space_root, context.kernel_stack_top()))
+}
+
+/// Activate a selected process's address space and return frame.
+pub fn activate_execution_context(
+    pid: ProcessId,
+) -> Option<*mut crate::cpu::vectors::InterruptFrame> {
+    let (root, kernel_stack_top) = execution_context_layout(pid)?;
+    // SAFETY: execution contexts retain a live, page-aligned root that maps
+    // the kernel image, direct map, and this process's kernel-entry stack.
+    unsafe { crate::vmm::page_table::load_pml4(root) };
+    crate::cpu::tss::set_privilege_stack(kernel_stack_top);
+    execution_frame_ptr(pid)
+}
+
+pub fn has_execution_context(pid: ProcessId) -> bool {
+    TABLE
+        .lock()
+        .get(pid)
+        .is_some_and(|process| process.execution_context.is_some())
+}
+
+pub fn pending_wake_result(pid: ProcessId) -> Option<(ProcessId, ExitStatus)> {
+    TABLE.lock().get(pid)?.wake_result
+}
+
+/// Set the return register of a saved process context.
+pub fn set_execution_return_value(pid: ProcessId, value: u64) -> bool {
+    let mut table = TABLE.lock();
+    let Some(context) = table
+        .get_mut(pid)
+        .and_then(|process| process.execution_context.as_mut())
+    else {
+        return false;
+    };
+    context.lock().set_return_value(value);
+    true
+}
+
+/// Release stacks retired by a process switch.
+///
+/// The interrupt entry calls this only after a prior return switched away
+/// from the stack being released.
+pub fn release_deferred_kernel_stacks() {
+    #[cfg(target_os = "none")]
+    let interrupts_enabled = crate::cpu::disable_interrupts();
+    let mut contexts = DEFERRED_CONTEXTS.lock();
+    for context in contexts.iter_mut() {
+        *context = None;
+    }
+    drop(contexts);
+    #[cfg(target_os = "none")]
+    crate::cpu::restore_interrupts(interrupts_enabled);
 }
 
 /// Mark a process as running.
 pub fn set_running(pid: ProcessId) {
     let mut table = TABLE.lock();
-    if let Some(process) = table.get_mut(pid) {
-        process.set_running();
+    let Some(state) = table.get(pid).map(|process| process.state) else {
+        return;
+    };
+    if !matches!(state, ProcessState::Created | ProcessState::Runnable | ProcessState::Running) {
+        return;
     }
-    *RUNNING.lock() = Some(pid);
-    // Add to scheduler runnable queue and set as current.
+
     let mut sched = scheduler::lock();
-    sched.enqueue(pid);
+    match state {
+        ProcessState::Created if sched.contains(pid) => return,
+        ProcessState::Runnable if !sched.contains(pid) => return,
+        ProcessState::Running if sched.current() == Some(pid) => return,
+        _ => {}
+    }
+
+    if let Some(previous) = sched.current() {
+        if previous != pid {
+            if !table
+                .get(previous)
+                .is_some_and(|process| process.state == ProcessState::Running)
+                || sched.contains(previous)
+                || !sched.enqueue(previous)
+            {
+                return;
+            }
+            if let Some(previous_process) = table.get_mut(previous) {
+                previous_process.state = ProcessState::Runnable;
+            }
+            sched.set_current(None);
+        }
+    }
+    match state {
+        ProcessState::Created => {
+            if let Some(process) = table.get_mut(pid) {
+                process.state = ProcessState::Runnable;
+            } else {
+                return;
+            }
+        }
+        ProcessState::Runnable => {
+            if !sched.dequeue(pid) {
+                return;
+            }
+        }
+        ProcessState::Running => {
+            if sched.current().is_some() {
+                return;
+            }
+        }
+        _ => return,
+    }
+    if let Some(process) = table.get_mut(pid) {
+        process.state = ProcessState::Running;
+    }
     sched.set_current(Some(pid));
 }
 
 /// Record how a process ended and release all owned resources.
 pub fn finish(pid: ProcessId, status: ExitStatus) {
-    let parent = {
-        let mut table = TABLE.lock();
-        if let Some(process) = table.get_mut(pid) {
-            let _handles: alloc::vec::Vec<u32> = process
-                .resources
-                .handles
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| process.resources.used[*i])
-                .map(|(_, &h)| h)
-                .collect();
-            process.resources.clear();
-            process.finish(status);
-            // Update scheduler: remove from runnable, mark as terminal.
-            process.state = match status {
-                ExitStatus::Exited(_) => ProcessState::Exited,
-                ExitStatus::Faulted(_) => ProcessState::Faulted,
-                ExitStatus::Rejected(_) => ProcessState::Faulted,
-                ExitStatus::Pending => ProcessState::Exited,
-            };
-            process.parent
-        } else {
-            None
-        }
+    let effective_status = if status == ExitStatus::Pending {
+        ExitStatus::Exited(0)
+    } else {
+        status
     };
-    
-    // Update scheduler outside the table lock
-    scheduler::exit_current_process();
-    scheduler::reap_process(pid);
-    
-    // Reparent orphaned children.
-    if let Some(parent_pid) = parent {
-        let mut table = TABLE.lock();
-        for process in table.processes.iter_mut() {
-            if process.parent == Some(pid) {
-                process.parent = None;
+    let terminal_state = match effective_status {
+        ExitStatus::Faulted(_) | ExitStatus::Rejected(_) => ProcessState::Faulted,
+        _ => ProcessState::Exited,
+    };
+
+    let mut table = TABLE.lock();
+    let Some(process) = table.get_mut(pid) else {
+        return;
+    };
+    if matches!(process.state, ProcessState::Exited | ProcessState::Faulted | ProcessState::Reaped) {
+        return;
+    }
+    process.finish(effective_status);
+    process.state = terminal_state;
+    process.wait_target = None;
+    process.wake_result = None;
+    let parent_pid = process.parent;
+
+    let mut sched = scheduler::lock();
+    sched.detach(pid);
+    for child in &mut table.processes {
+        if child.parent == Some(pid) {
+            child.parent = None;
+        }
+    }
+
+    if let Some(parent_pid) = parent_pid {
+        let should_wake = table
+            .get(parent_pid)
+            .is_some_and(|parent| {
+                parent.state == ProcessState::Waiting
+                    && parent.wait_target.is_none_or(|target| target == pid)
+            });
+        if should_wake && sched.enqueue(parent_pid) {
+            if let Some(parent) = table.get_mut(parent_pid) {
+                parent.state = ProcessState::Runnable;
+                parent.wake_result = Some((pid, effective_status));
             }
         }
-        // Wake up the parent if it was waiting for this child.
-        scheduler::wakeup_process(parent_pid);
-    }
-    
-    let mut running = RUNNING.lock();
-    if *running == Some(pid) {
-        *running = None;
     }
 }
 
@@ -222,10 +531,112 @@ pub fn find_mut(pid: ProcessId) -> Option<()> {
     }
 }
 
+fn apply_closed_handle_results(
+    resources: &mut crate::process::process::ResourceTable,
+    handles: &[u32; MAX_RESOURCES],
+    closed: &[bool; MAX_RESOURCES],
+    count: usize,
+) -> usize {
+    let mut failures = 0;
+    for index in 0..count {
+        if closed[index] {
+            resources.remove_handle(handles[index]);
+        } else {
+            failures += 1;
+        }
+    }
+    failures
+}
+
 /// Mark process as reaped.
 pub fn reap(pid: ProcessId) -> bool {
+    let _reap_guard = REAP_LOCK.lock();
     let mut table = TABLE.lock();
-    table.reap(pid)
+    let Some(index) = table.processes.iter().position(|process| process.id == pid) else {
+        return false;
+    };
+    if !matches!(
+        table.processes[index].state,
+        ProcessState::Exited | ProcessState::Faulted
+    ) {
+        return false;
+    }
+    if table.processes[index].address_space.owned_frames_count > 0
+        && table.processes[index].address_space.cleanup(0) > 0
+    {
+        return false;
+    }
+    let mut handles = [0; MAX_RESOURCES];
+    let mut handle_count = 0;
+    for (index, handle) in table.processes[index].resources.handles.iter().enumerate() {
+        if table.processes[index].resources.used[index] {
+            handles[handle_count] = *handle;
+            handle_count += 1;
+        }
+    }
+    drop(table);
+
+    let mut closed = [false; MAX_RESOURCES];
+    if handle_count > 0 {
+        match crate::storage::with_filesystem(|fs| {
+            let mut closed = [false; MAX_RESOURCES];
+            for index in 0..handle_count {
+                closed[index] = fs.close(crate::fs::FileHandle(handles[index])).is_ok();
+            }
+            closed
+        }) {
+            Ok(results) => closed = results,
+            Err(error) => unsafe {
+                serial::write_str("Elvaris kernel: resource: process handles could not be closed: ");
+                serial::write_str(error.description());
+                serial::write_newline();
+            },
+        }
+    }
+
+    let mut table = TABLE.lock();
+    let Some(index) = table.processes.iter().position(|process| process.id == pid) else {
+        return false;
+    };
+    let failed_closes = apply_closed_handle_results(
+        &mut table.processes[index].resources,
+        &handles,
+        &closed,
+        handle_count,
+    );
+    if failed_closes > 0 {
+        unsafe {
+            serial::write_str("Elvaris kernel: resource: process reap deferred; handle close failures=");
+            serial::write_fmt(core::format_args!("{}", failed_closes));
+            serial::write_newline();
+        }
+        return false;
+    }
+
+    let mut deferred = DEFERRED_CONTEXTS.lock();
+    let deferred_slot = if table.processes[index].execution_context.is_some() {
+        let Some(slot) = deferred.iter().position(Option::is_none) else {
+            unsafe {
+                serial::write_str("Elvaris kernel: resource: deferred context capacity exhausted\r\n");
+            }
+            return false;
+        };
+        Some(slot)
+    } else {
+        None
+    };
+    let mut process = table.processes.remove(index);
+    if let Some(slot) = deferred_slot {
+        deferred[slot] = process.execution_context.take();
+    }
+    process.resources.clear();
+    process.state = ProcessState::Reaped;
+    process.wait_target = None;
+    process.wake_result = None;
+    scheduler::lock().detach(pid);
+    drop(deferred);
+    drop(table);
+    true
 }
 
 /// Reap a process exactly once (idempotent). Returns true only on first successful reap.
@@ -240,10 +651,7 @@ pub fn count() -> usize {
 
 /// Mark a process as waiting.
 pub fn set_waiting(pid: ProcessId) {
-    let mut table = TABLE.lock();
-    if let Some(process) = table.get_mut(pid) {
-        process.state = ProcessState::Waiting;
-    }
+    let _ = mark_blocked(pid);
 }
 
 /// Wait for a specific child process (wrapper around wait).
@@ -256,114 +664,110 @@ pub fn wait_any() -> Option<(ProcessId, ExitStatus)> {
     wait(None)
 }
 
-/// Wait for a child process to exit/fault and reap it.
-///
-/// This function blocks (does not busy-loop) by removing the current
-/// process from the runnable queue and returning None when the child
-/// has not yet exited. The caller should call this function repeatedly
-/// until it returns Some, or use the blocking wait mechanism.
+/// Wait for one child. A running child blocks the current parent and returns
+/// `None`; its exit makes the parent Ready. The parent consumes and reaps the
+/// result on a later call after it has been selected to run again.
 pub fn wait(pid: Option<ProcessId>) -> Option<(ProcessId, ExitStatus)> {
     let mut table = TABLE.lock();
-    if let Some(target_pid) = pid {
-        if let Some(process) = table.processes.iter().find(|p| p.id == target_pid) {
-            if process.state == ProcessState::Exited || process.state == ProcessState::Faulted {
-                let status = process.status;
-                // Reap the process
-                let process = table.processes.iter_mut().find(|p| p.id == target_pid).unwrap();
-                process.state = ProcessState::Reaped;
-                // cleanup
-let handles: alloc::vec::Vec<u32> = process
-                    .resources
-                    .handles
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, _)| process.resources.used[*i])
-                    .map(|(_, &h)| h)
-                    .collect();
-                process.resources.clear();
-                let _ = crate::storage::with_filesystem(|fs| {
-                    for h in handles {
-                        let _ = fs.close(crate::fs::FileHandle(h));
-                    }
-                });
-                process.address_space.cleanup(0);
-                // Update scheduler: reap the process.
-                scheduler::reap_process(target_pid);
-                return Some((target_pid, status));
-            }
-            // Child is still running - block the caller (parent)
-            // The caller is the process that called wait, not the child.
-            // We need to find the caller from the RUNNING state.
-            let caller = *RUNNING.lock();
-            if let Some(caller_pid) = caller {
-                if caller_pid != target_pid {
-                    // Mark caller as waiting
-                    if let Some(caller_process) = table.processes.iter_mut().find(|p| p.id == caller_pid) {
-                        caller_process.state = ProcessState::Waiting;
-                    }
-                    // Block the caller in the scheduler
-                    scheduler::block_current(caller_pid);
-                }
-            }
-            return None;
-        }
+    let parent_pid = scheduler::lock().current()?;
+    if table.get(parent_pid)?.state != ProcessState::Running {
         return None;
     }
-    // Wait for any child - find first exited/faulted process
-    for process in table.processes.iter_mut() {
-        if process.state == ProcessState::Exited || process.state == ProcessState::Faulted {
-            let status = process.status;
-            let pid_res = process.id;
-            process.state = ProcessState::Reaped;
-            process.address_space.cleanup(0);
-            process.resources.clear();
-            // Update scheduler: reap the process.
-            scheduler::reap_process(pid_res);
-            return Some((pid_res, status));
-        }
-    }
-    None
-}
 
-/// Clean up a terminated process
-pub fn cleanup_process(pid: ProcessId) {
-    let mut table = TABLE.lock();
-    if let Some(process) = table.processes.iter_mut().find(|p| p.id == pid) {
-        if process.state == ProcessState::Exited || process.state == ProcessState::Faulted {
-            let handles: alloc::vec::Vec<u32> = process
-                .resources
-                .handles
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| process.resources.used[*i])
-                .map(|(_, &h)| h)
-                .collect();
-            process.resources.clear();
-            let _ = crate::storage::with_filesystem(|fs| {
-                for h in handles {
-                    let _ = fs.close(crate::fs::FileHandle(h));
-                }
-            })
-            .ok();
-            process.address_space.cleanup(0);
+    if let Some(target_pid) = pid {
+        if target_pid == parent_pid
+            || table
+                .get(target_pid)
+                .is_none_or(|child| child.parent != Some(parent_pid))
+        {
+            return None;
         }
+    } else if !table
+        .processes
+        .iter()
+        .any(|child| child.parent == Some(parent_pid))
+    {
+        return None;
     }
+
+    let completed_child = table
+        .processes
+        .iter()
+        .find(|child| {
+            child.parent == Some(parent_pid)
+                && pid.is_none_or(|target| child.id == target)
+                && matches!(child.state, ProcessState::Exited | ProcessState::Faulted)
+        })
+        .map(|child| (child.id, child.status));
+
+    if let Some((child_pid, status)) = completed_child {
+        let parent = table.get(parent_pid)?;
+        if parent
+            .wait_target
+            .is_some_and(|target| target != child_pid)
+        {
+            return None;
+        }
+        drop(table);
+        if !reap(child_pid) {
+            return None;
+        }
+        if let Some(parent) = TABLE.lock().get_mut(parent_pid) {
+            if parent.wait_target == Some(child_pid)
+                || parent.wake_result.is_some_and(|(pid, _)| pid == child_pid)
+            {
+                parent.wait_target = None;
+                parent.wake_result = None;
+            }
+        }
+        return Some((child_pid, status));
+    }
+
+    let parent = table.get_mut(parent_pid)?;
+    parent.state = ProcessState::Waiting;
+    parent.wait_target = pid;
+    parent.wake_result = None;
+    scheduler::lock().detach(parent_pid);
+    None
 }
 
 /// Report the table of the processes on the console.
 pub fn report() {
-    let table = TABLE.lock();
+    let processes = match current_process() {
+        Some(caller) => match inspect_all_for(caller) {
+            Ok(processes) => processes,
+            Err(_) => {
+                unsafe {
+                    serial::write_str("Elvaris kernel: ps: inspection failed\r\n");
+                }
+                return;
+            }
+        },
+        None => inspect_all(),
+    };
     unsafe {
         serial::write_str("Elvaris kernel: ps: pid state name\r\n");
-        for process in table.processes.iter() {
+        for process in &processes {
             serial::write_str("Elvaris kernel: ps: ");
-            serial::write_fmt(core::format_args!("{}", process.id.0));
+            serial::write_fmt(core::format_args!("{}", process.pid));
             serial::write_str(" ");
-            serial::write_str(process.state.name());
+            serial::write_str(process.state);
             serial::write_str(" ");
             serial::write_str(&process.name);
             serial::write_str(" ");
-            serial::write_str(process.status.name());
+            serial::write_str(process.exit_status);
+            serial::write_str(" uid=");
+            serial::write_fmt(core::format_args!("{}", process.uid));
+            serial::write_str(" gid=");
+            serial::write_fmt(core::format_args!("{}", process.gid));
+            serial::write_str(" ticks=");
+            serial::write_fmt(core::format_args!("{}", process.cpu_ticks));
+            serial::write_str(" frames=");
+            serial::write_fmt(core::format_args!("{}", process.frames));
+            serial::write_str(" handles=");
+            serial::write_fmt(core::format_args!("{}", process.handles));
+            serial::write_str(" children=");
+            serial::write_fmt(core::format_args!("{}", process.child_count));
             serial::write_str("\r\n");
         }
     }
@@ -393,94 +797,137 @@ pub mod address_space;
 pub mod process;
 pub mod scheduler;
 
-/// Remove fully reaped processes from the table (prevents reuse/leaks).
-pub fn prune_reaped() {
-    let mut table = TABLE.lock();
-    table.processes.retain(|p| p.state != ProcessState::Reaped);
-}
-
 /// Enqueue a process in the runnable queue when it becomes ready.
 pub fn enqueue_in_scheduler(pid: ProcessId) -> bool {
-    scheduler::enqueue_process(pid)
-}
-
-/// Dequeue a process from the runnable queue.
-pub fn dequeue_from_scheduler(pid: ProcessId) -> bool {
-    scheduler::dequeue_process(pid)
+    let table = TABLE.lock();
+    if table.get(pid).is_none_or(|process| process.state != ProcessState::Runnable) {
+        return false;
+    }
+    scheduler::lock().enqueue(pid)
 }
 
 /// Block the current process in the scheduler.
 pub fn block_in_scheduler(pid: ProcessId) -> bool {
-    scheduler::block_current(pid)
+    mark_blocked(pid)
 }
 
 /// Wake up a process in the scheduler.
 pub fn wakeup_in_scheduler(pid: ProcessId) -> bool {
-    scheduler::wakeup_process(pid)
+    mark_ready(pid)
 }
 
 /// Exit the current process in the scheduler.
 pub fn exit_in_scheduler() -> Option<ProcessId> {
-    scheduler::exit_current_process()
+    let pid = scheduler::lock().current()?;
+    finish(pid, ExitStatus::Exited(0));
+    Some(pid)
 }
 
 /// Reap a process in the scheduler.
 pub fn reap_in_scheduler(pid: ProcessId) -> bool {
-    scheduler::reap_process(pid)
+    reap(pid)
 }
 
 /// Pick the next runnable process from the scheduler.
 pub fn schedule_next_process() -> Option<ProcessId> {
-    scheduler::schedule_next()
+    let mut table = TABLE.lock();
+    let mut sched = scheduler::lock();
+    if sched.current().is_some() {
+        return None;
+    }
+    while let Some(pid) = sched.pick_next() {
+        let Some(process) = table.get_mut(pid) else {
+            continue;
+        };
+        if process.state != ProcessState::Runnable {
+            continue;
+        }
+        process.state = ProcessState::Running;
+        sched.set_current(Some(pid));
+        return Some(pid);
+    }
+    None
 }
 
 /// Number of runnable processes in the scheduler.
 pub fn scheduler_runnable_count() -> usize {
-    scheduler::runnable_count()
+    scheduler::lock().runnable_count()
 }
 
 /// Number of blocked processes in the scheduler.
 pub fn scheduler_blocked_count() -> usize {
-    scheduler::blocked_count()
+    TABLE.lock().processes.iter().filter(|p| p.state == ProcessState::Waiting).count()
 }
 
 /// Number of terminal processes in the scheduler.
 pub fn scheduler_terminal_count() -> usize {
-    scheduler::terminal_count()
+    TABLE.lock().processes.iter().filter(|p| {
+        matches!(p.state, ProcessState::Exited | ProcessState::Faulted)
+    }).count()
 }
 
 /// Check if there are any runnable processes in the scheduler.
 pub fn has_runnable_processes() -> bool {
-    scheduler::has_runnable()
+    scheduler_runnable_count() > 0
 }
 
 /// Total number of processes tracked by the scheduler.
 pub fn scheduler_total_count() -> usize {
-    scheduler::total_count()
+    TABLE.lock().processes.iter().filter(|p| p.state != ProcessState::Reaped).count()
 }
 
 /// Clear the scheduler. Used in tests.
 #[cfg(test)]
 pub fn clear_scheduler() {
-    scheduler::clear_scheduler();
+    *TABLE.lock() = ProcessTable::new();
+    scheduler::lock().clear();
+    release_deferred_kernel_stacks();
 }
 
 /// Mark a process blocked (transition to Waiting).
 pub fn mark_blocked(pid: ProcessId) -> bool {
-    let result = transition(pid, ProcessState::Waiting);
-    if result {
-        scheduler::block_current(pid);
+    let mut table = TABLE.lock();
+    let current = scheduler::lock().current();
+    if current != Some(pid) {
+        return false;
     }
-    result
+    let Some(process) = table.get_mut(pid) else {
+        return false;
+    };
+    if process.state != ProcessState::Running {
+        return false;
+    }
+    process.state = ProcessState::Waiting;
+    process.wait_target = None;
+    process.wake_result = None;
+    scheduler::lock().detach(pid);
+    true
 }
 
 /// Mark a process ready (transition to Runnable).
 pub fn mark_ready(pid: ProcessId) -> bool {
-    let result = transition(pid, ProcessState::Runnable);
-    if result {
-        scheduler::wakeup_process(pid);
+    let mut table = TABLE.lock();
+    let Some(process) = table.get(pid) else {
+        return false;
+    };
+    if process.state != ProcessState::Waiting {
+        return false;
     }
-    result
+    let mut sched = scheduler::lock();
+    if !sched.enqueue(pid) {
+        return false;
+    }
+    if let Some(process) = table.get_mut(pid) {
+        process.state = ProcessState::Runnable;
+        process.wait_target = None;
+        process.wake_result = None;
+    }
+    true
+}
+
+/// The process currently selected by the scheduler.
+pub fn current_process() -> Option<ProcessId> {
+    scheduler::lock().current()
 }
 
 /// Resource usage snapshot for a process.
@@ -489,50 +936,268 @@ pub fn resource_usage(pid: ProcessId) -> Option<(usize, u64, u64)> {
     table.processes.iter().find(|p| p.id == pid).map(|p| (p.resources.count, p.frames_owned, p.syscalls))
 }
 
+/// Count open handles and owned address-space frames across the process table.
+pub fn resource_totals() -> (usize, usize) {
+    let table = TABLE.lock();
+    table.processes.iter().fold((0, 0), |(handles, frames), process| {
+        (
+            handles + process.resources.count,
+            frames + process.address_space.owned_frames_count,
+        )
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResourceSnapshot {
+    pub active_processes: usize,
+    pub zombie_processes: usize,
+    pub allocated_frames: u64,
+    pub user_frames: usize,
+    pub user_stacks: usize,
+    pub user_stack_pages: usize,
+    pub kernel_stacks: usize,
+    pub kernel_stack_bytes: usize,
+    pub open_handles: usize,
+    pub child_status_records: usize,
+    pub runnable_processes: usize,
+    pub blocked_processes: usize,
+    pub active_devices: usize,
+    pub network_buffers: usize,
+    pub network_buffer_bytes: usize,
+    pub heap_capacity_bytes: Option<u64>,
+    pub heap_used_bytes: Option<u64>,
+}
+
+pub fn resource_snapshot() -> ResourceSnapshot {
+    let (
+        active_processes,
+        zombie_processes,
+        user_frames,
+        user_stacks,
+        kernel_stacks,
+        open_handles,
+        child_status_records,
+    ) = {
+        let table = TABLE.lock();
+        let mut active_processes = 0;
+        let mut zombie_processes = 0;
+        let mut user_frames = 0;
+        let mut user_stacks = 0;
+        let mut kernel_stacks = 0;
+        let mut open_handles = 0;
+        let mut child_status_records = 0;
+
+        for process in &table.processes {
+            match process.state {
+                ProcessState::Exited | ProcessState::Faulted => {
+                    zombie_processes += 1;
+                    if process.parent.is_some() {
+                        child_status_records += 1;
+                    }
+                }
+                ProcessState::Reaped => {}
+                _ => active_processes += 1,
+            }
+            user_frames += process.address_space.owned_frames_count;
+            if process.address_space.user_pages != 0 {
+                user_stacks += 1;
+            }
+            open_handles += process.resources.count;
+            if process.execution_context.is_some() {
+                kernel_stacks += 1;
+            }
+        }
+
+        (
+            active_processes,
+            zombie_processes,
+            user_frames,
+            user_stacks,
+            kernel_stacks,
+            open_handles,
+            child_status_records,
+        )
+    };
+
+    let (network_buffers, network_buffer_bytes) = crate::net::buffer::allocation_stats();
+    let heap_stats = crate::heap::stats().ok();
+    ResourceSnapshot {
+        active_processes,
+        zombie_processes,
+        allocated_frames: crate::pmm::with_allocator(|allocator| allocator.allocated_frames()),
+        user_frames,
+        user_stacks,
+        user_stack_pages: user_stacks.saturating_mul(crate::user::address::USER_STACK_PAGES),
+        kernel_stacks,
+        kernel_stack_bytes: kernel_stacks
+            .saturating_mul(crate::process::process::KERNEL_STACK_SIZE),
+        open_handles,
+        child_status_records,
+        runnable_processes: scheduler_runnable_count(),
+        blocked_processes: scheduler_blocked_count(),
+        active_devices: crate::device::active_device_count(),
+        network_buffers,
+        network_buffer_bytes,
+        heap_capacity_bytes: heap_stats.map(|stats| stats.arena.capacity),
+        heap_used_bytes: heap_stats.map(|stats| stats.arena.used_bytes),
+    }
+}
+
 /// Enforce state transition rules. Returns false on illegal transition.
 pub fn transition(pid: ProcessId, new_state: ProcessState) -> bool {
     let mut table = TABLE.lock();
-    if let Some(process) = table.get_mut(pid) {
-        let ok = match (process.state, new_state) {
-            (ProcessState::Created, ProcessState::Runnable) => true,
-            (ProcessState::Runnable, ProcessState::Running) => true,
-            (ProcessState::Running, ProcessState::Waiting) => true,
-            (ProcessState::Running, ProcessState::Runnable) => true,
-            (ProcessState::Running, ProcessState::Exited) => true,
-            (ProcessState::Running, ProcessState::Faulted) => true,
-            (ProcessState::Waiting, ProcessState::Runnable) => true,
-            _ => false,
-        };
-        if ok {
-            process.state = new_state;
-        }
-        return ok;
+    let Some(old_state) = table.get(pid).map(|process| process.state) else {
+        return false;
+    };
+    let allowed = matches!(
+        (old_state, new_state),
+        (ProcessState::Created, ProcessState::Runnable)
+            | (ProcessState::Runnable, ProcessState::Running)
+            | (ProcessState::Running, ProcessState::Waiting)
+            | (ProcessState::Running, ProcessState::Runnable)
+            | (ProcessState::Waiting, ProcessState::Runnable)
+    );
+    if !allowed {
+        return false;
     }
-    false
+    let mut sched = scheduler::lock();
+    if matches!(
+        (old_state, new_state),
+        (ProcessState::Runnable, ProcessState::Running)
+            | (ProcessState::Running, ProcessState::Waiting)
+            | (ProcessState::Running, ProcessState::Runnable)
+    ) && sched.current() != Some(pid)
+    {
+        return false;
+    }
+    match (old_state, new_state) {
+        (ProcessState::Created, ProcessState::Runnable)
+        | (ProcessState::Waiting, ProcessState::Runnable)
+        | (ProcessState::Running, ProcessState::Runnable) => {
+            if !sched.enqueue(pid) {
+                return false;
+            }
+            if old_state == ProcessState::Running {
+                sched.set_current(None);
+            }
+        }
+        (ProcessState::Runnable, ProcessState::Running) => {
+            if !sched.dequeue(pid) {
+                return false;
+            }
+            sched.set_current(Some(pid));
+        }
+        (ProcessState::Running, ProcessState::Waiting) => sched.detach(pid),
+        _ => {}
+    }
+    if let Some(process) = table.get_mut(pid) {
+        process.state = new_state;
+        if new_state != ProcessState::Waiting {
+            process.wait_target = None;
+            if new_state != ProcessState::Runnable {
+                process.wake_result = None;
+            }
+        }
+    }
+    true
 }
 
 #[derive(Debug, Clone)]
 pub struct ProcessInfo {
     pub pid: u64,
+    /// Always zero while process IDs are never reused.
+    pub generation: u64,
     pub parent: Option<u64>,
+    pub uid: u64,
+    pub gid: u64,
     pub state: &'static str,
+    pub exit_status: &'static str,
     pub exit_code: Option<u64>,
+    pub started_at_tick: u64,
+    pub cpu_ticks: u64,
+    pub memory_bytes: u64,
     pub handles: usize,
+    pub child_count: usize,
     pub frames: u64,
     pub syscalls: u64,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessLookupError {
+    NotFound,
+    PermissionDenied,
 }
 
 pub fn inspect(pid: ProcessId) -> Option<ProcessInfo> {
     let table = TABLE.lock();
-    table.processes.iter().find(|p| p.id == pid).map(|p| ProcessInfo {
-        pid: p.id.0,
-        parent: p.parent.map(|x| x.0),
-        state: p.state.name(),
-        exit_code: p.exit_code(),
-        handles: p.resources.count,
-        frames: p.frames_owned,
-        syscalls: p.syscalls,
-    })
+    table.find(pid).map(|process| process_info(&table, process))
+}
+
+pub fn inspect_for(
+    caller: ProcessId,
+    target: ProcessId,
+) -> Result<ProcessInfo, ProcessLookupError> {
+    let table = TABLE.lock();
+    let caller_process = table.find(caller).ok_or(ProcessLookupError::NotFound)?;
+    let target_process = table.find(target).ok_or(ProcessLookupError::NotFound)?;
+    if !can_inspect(caller_process, target_process) {
+        return Err(ProcessLookupError::PermissionDenied);
+    }
+    Ok(process_info(&table, target_process))
+}
+
+pub fn inspect_all_for(
+    caller: ProcessId,
+) -> Result<Vec<ProcessInfo>, ProcessLookupError> {
+    let table = TABLE.lock();
+    let caller_process = table.find(caller).ok_or(ProcessLookupError::NotFound)?;
+    Ok(table
+        .processes
+        .iter()
+        .filter(|target| can_inspect(caller_process, target))
+        .map(|target| process_info(&table, target))
+        .collect())
+}
+
+fn can_inspect(caller: &Process, target: &Process) -> bool {
+    caller.security.credentials.is_privileged()
+        || caller.security.uid == target.security.uid
+        || caller.parent == Some(target.id)
+        || target.parent == Some(caller.id)
+}
+
+fn process_info(table: &ProcessTable, process: &Process) -> ProcessInfo {
+    let context_stack_bytes = process
+        .execution_context
+        .as_ref()
+        .map_or(0, |context| context.lock().kernel_stack_bytes() as u64);
+    let memory_bytes = process
+        .frames_owned
+        .saturating_mul(crate::vmm::page_table::PAGE_SIZE)
+        .saturating_add(context_stack_bytes);
+    ProcessInfo {
+        pid: process.id.0,
+        generation: 0,
+        parent: process.parent.map(|parent| parent.0),
+        uid: process.security.uid,
+        gid: process.security.gid,
+        state: process.state.name(),
+        exit_status: process.status.name(),
+        exit_code: process.exit_code(),
+        started_at_tick: process.started_at_tick,
+        cpu_ticks: process.cpu_ticks,
+        memory_bytes,
+        handles: process.resources.count,
+        child_count: table
+            .processes
+            .iter()
+            .filter(|child| child.parent == Some(process.id))
+            .count(),
+        frames: process.frames_owned,
+        syscalls: process.syscalls,
+        name: process.name.clone(),
+    }
 }
 
 pub fn active_count() -> usize {
@@ -545,23 +1210,98 @@ pub fn zombie_count() -> usize {
 
 pub fn inspect_all() -> alloc::vec::Vec<ProcessInfo> {
     let table = TABLE.lock();
-    table.processes.iter().map(|p| ProcessInfo {
-        pid: p.id.0,
-        parent: p.parent.map(|x| x.0),
-        state: p.state.name(),
-        exit_code: p.exit_code(),
-        handles: p.resources.count,
-        frames: p.frames_owned,
-        syscalls: p.syscalls,
-    }).collect()
+    table
+        .processes
+        .iter()
+        .map(|process| process_info(&table, process))
+        .collect()
+}
+
+pub fn record_cpu_tick(pid: ProcessId) {
+    if let Some(process) = TABLE.lock().get_mut(pid) {
+        process.cpu_ticks = process.cpu_ticks.saturating_add(1);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cpu::vectors::InterruptFrame;
+    use std::sync::Mutex;
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn register(name: &str, parent: Option<ProcessId>, entry: u64) -> ProcessId {
+        super::register(name, parent, entry).expect("test process registration")
+    }
+
+    #[test]
+    fn saved_execution_frame_remains_stable_when_process_table_grows() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        clear_scheduler();
+        let pid = register("context", None, 0x1234);
+        let initial = InterruptFrame {
+            r15: 0,
+            r14: 0,
+            r13: 0,
+            r12: 0,
+            r11: 0,
+            r10: 0,
+            r9: 0,
+            r8: 0,
+            rdi: 0,
+            rsi: 0,
+            rbp: 0,
+            rbx: 0,
+            rdx: 0,
+            rcx: 0,
+            rax: 0,
+            vector: 128,
+            error_code: 0,
+            rip: 0x1234,
+            cs: 0x23,
+            rflags: 0x202,
+            rsp: 0x8000,
+            ss: 0x1B,
+        };
+        assert!(install_execution_context(pid, initial, 0x1000));
+        assert_eq!(
+            inspect(pid).unwrap().memory_bytes,
+            crate::process::process::KERNEL_STACK_SIZE as u64
+        );
+        let saved_frame = execution_frame_ptr(pid).expect("installed context frame");
+
+        for index in 1..MAX_PROCESSES {
+            register("table-growth", None, index as u64);
+        }
+
+        let updated = InterruptFrame {
+            rip: 0x5678,
+            rsp: 0x9000,
+            rax: 42,
+            ..initial
+        };
+        assert!(save_execution_frame(pid, &updated));
+        let frame_after_growth = execution_frame_ptr(pid).expect("saved context frame");
+        assert_eq!(frame_after_growth, saved_frame);
+        // SAFETY: the process has not been reaped; its context owns this
+        // stable frame allocation for the duration of this test.
+        let restored = unsafe { *frame_after_growth };
+        assert_eq!(restored.rip, updated.rip);
+        assert_eq!(restored.rsp, updated.rsp);
+        assert_eq!(restored.rax, updated.rax);
+
+        let (root, kernel_stack_top) =
+            execution_context_layout(pid).expect("installed context layout");
+        assert_eq!(root, 0x1000);
+        assert_eq!(kernel_stack_top & 0xF, 0);
+        clear_scheduler();
+    }
 
     #[test]
     fn pid_unique_and_cleanup() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        clear_scheduler();
         let p = register("t", None, 0);
         finish(p, ExitStatus::Exited(0));
         let info = inspect(p).unwrap();
@@ -571,7 +1311,108 @@ mod tests {
     }
 
     #[test]
+    fn pid_allocation_is_monotonic_and_stops_before_wraparound() {
+        let mut table = ProcessTable::new();
+        assert_eq!(table.allocate_pid(), Some(ProcessId(1)));
+        assert_eq!(table.allocate_pid(), Some(ProcessId(2)));
+        table.next_pid = u64::MAX;
+        assert_eq!(table.allocate_pid(), None);
+        assert_eq!(table.next_pid, u64::MAX);
+    }
+
+    #[test]
+    fn process_registration_reports_capacity_and_pid_exhaustion_separately() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        clear_scheduler();
+        TABLE.lock().next_pid = u64::MAX;
+        assert_eq!(
+            register_result("exhausted", None, 0),
+            Err(ProcessRegistrationError::PidExhausted)
+        );
+
+        clear_scheduler();
+        for _ in 0..MAX_PROCESSES {
+            register("capacity", None, 0);
+        }
+        assert_eq!(
+            register_result("full", None, 0),
+            Err(ProcessRegistrationError::Capacity)
+        );
+        clear_scheduler();
+    }
+
+    #[test]
+    fn reaped_pid_is_not_reused_for_a_later_process() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        clear_scheduler();
+        let mut previous = None;
+        for _ in 0..40 {
+            let pid = register("repeated", None, 0);
+            assert!(previous.is_none_or(|previous: ProcessId| pid > previous));
+            finish(pid, ExitStatus::Exited(0));
+            assert!(reap_once(pid));
+            assert!(inspect(pid).is_none());
+            previous = Some(pid);
+        }
+        clear_scheduler();
+    }
+
+    #[test]
+    fn inspection_is_a_permission_checked_snapshot_with_inherited_identity() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        clear_scheduler();
+        let user = SecurityIdentity {
+            uid: crate::security::USER_UID,
+            gid: crate::security::USER_GID,
+            credentials: crate::security::Credentials::user(),
+        };
+        let parent = register_with_identity("parent", None, 0, user.clone()).unwrap();
+        let child = register("child", Some(parent), 0);
+        let service = SecurityIdentity {
+            uid: crate::security::identity::SERVICE_UID,
+            gid: crate::security::identity::SERVICE_GID,
+            credentials: crate::security::Credentials::service(),
+        };
+        let unrelated = register_with_identity("unrelated", None, 0, service).unwrap();
+
+        let child_info = inspect_for(parent, child).unwrap();
+        assert_eq!(child_info.parent, Some(parent.0));
+        assert_eq!(child_info.uid, crate::security::USER_UID);
+        assert_eq!(child_info.gid, crate::security::USER_GID);
+        assert_eq!(child_info.name, "child");
+        assert_eq!(child_info.generation, 0);
+        assert_eq!(inspect_for(parent, parent).unwrap().child_count, 1);
+        record_cpu_tick(child);
+        record_cpu_tick(child);
+        assert_eq!(inspect_for(parent, child).unwrap().cpu_ticks, 2);
+        assert_eq!(inspect(child).unwrap().uid, crate::security::USER_UID);
+        assert_eq!(
+            inspect_for(unrelated, child).unwrap_err(),
+            ProcessLookupError::PermissionDenied
+        );
+        assert_eq!(
+            inspect_for(unrelated, ProcessId(u64::MAX)).unwrap_err(),
+            ProcessLookupError::NotFound
+        );
+        let visible = inspect_all_for(parent).unwrap();
+        assert!(visible.iter().any(|info| info.pid == child.0));
+        assert!(!visible.iter().any(|info| info.pid == unrelated.0));
+
+        finish(child, ExitStatus::Exited(23));
+        let zombie = inspect_for(parent, child).unwrap();
+        assert_eq!(zombie.state, "exited");
+        assert_eq!(zombie.exit_code, Some(23));
+        assert!(reap_once(child));
+        assert_eq!(
+            inspect_for(parent, child).unwrap_err(),
+            ProcessLookupError::NotFound
+        );
+        clear_scheduler();
+    }
+
+    #[test]
     fn blocked_process_is_never_scheduled() {
+        let _guard = TEST_LOCK.lock().unwrap();
         clear_scheduler();
         let p = register("blocked", None, 0);
         set_running(p);
@@ -585,6 +1426,7 @@ mod tests {
 
     #[test]
     fn exited_process_is_never_scheduled() {
+        let _guard = TEST_LOCK.lock().unwrap();
         clear_scheduler();
         let p = register("exited", None, 0);
         set_running(p);
@@ -596,6 +1438,7 @@ mod tests {
 
     #[test]
     fn reaped_process_is_never_scheduled() {
+        let _guard = TEST_LOCK.lock().unwrap();
         clear_scheduler();
         let p = register("reaped", None, 0);
         set_running(p);
@@ -608,6 +1451,7 @@ mod tests {
 
     #[test]
     fn process_is_awakened_exactly_once() {
+        let _guard = TEST_LOCK.lock().unwrap();
         clear_scheduler();
         let p = register("awake", None, 0);
         set_running(p);
@@ -621,6 +1465,7 @@ mod tests {
 
     #[test]
     fn terminated_process_cannot_be_awakened() {
+        let _guard = TEST_LOCK.lock().unwrap();
         clear_scheduler();
         let p = register("terminated", None, 0);
         set_running(p);
@@ -631,12 +1476,12 @@ mod tests {
 
     #[test]
     fn parent_blocks_while_child_is_running() {
+        let _guard = TEST_LOCK.lock().unwrap();
         clear_scheduler();
         let parent = register("parent", None, 0);
         let child = register("child", Some(parent), 0);
         set_running(parent);
-        // Parent blocks waiting for child
-        mark_blocked(parent);
+        assert!(wait_child(child).is_none());
         assert_eq!(scheduler_blocked_count(), 1);
         // Child runs
         set_running(child);
@@ -645,20 +1490,145 @@ mod tests {
 
     #[test]
     fn child_exit_wakes_waiting_parent() {
+        let _guard = TEST_LOCK.lock().unwrap();
         clear_scheduler();
         let parent = register("parent", None, 0);
         let child = register("child", Some(parent), 0);
         set_running(parent);
-        mark_blocked(parent);
+        assert!(wait_child(child).is_none());
         set_running(child);
         // Child exits - should wake parent
-        finish(child, ExitStatus::Exited(0));
+        finish(child, ExitStatus::Exited(42));
         assert_eq!(scheduler_runnable_count(), 1);
         assert_eq!(scheduler_blocked_count(), 0);
+        assert_eq!(schedule_next_process(), Some(parent));
+        assert_eq!(wait_child(child), Some((child, ExitStatus::Exited(42))));
+        assert!(inspect(child).is_none());
+    }
+
+    #[test]
+    fn wait_returns_a_child_that_exited_before_the_wait() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        clear_scheduler();
+        let parent = register("parent", None, 0);
+        let child = register("child", Some(parent), 0);
+
+        set_running(child);
+        finish(child, ExitStatus::Exited(11));
+        set_running(parent);
+
+        assert_eq!(wait_child(child), Some((child, ExitStatus::Exited(11))));
+        assert!(find(child).is_none());
+    }
+
+    #[test]
+    fn child_exit_does_not_wake_parent_waiting_for_another_child() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        clear_scheduler();
+        let parent = register("parent", None, 0);
+        let awaited = register("awaited", Some(parent), 0);
+        let unrelated = register("unrelated", Some(parent), 0);
+
+        set_running(parent);
+        assert!(wait_child(awaited).is_none());
+        set_running(unrelated);
+        finish(unrelated, ExitStatus::Exited(3));
+
+        assert_eq!(scheduler_blocked_count(), 1);
+        assert_eq!(scheduler_runnable_count(), 0);
+
+        set_running(awaited);
+        finish(awaited, ExitStatus::Exited(7));
+        assert_eq!(scheduler_runnable_count(), 1);
+        assert_eq!(schedule_next_process(), Some(parent));
+        assert_eq!(wait_child(awaited), Some((awaited, ExitStatus::Exited(7))));
+    }
+
+    #[test]
+    fn wait_rejects_non_child_without_blocking() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        clear_scheduler();
+        let parent = register("parent", None, 0);
+        let other_parent = register("other-parent", None, 0);
+        let child = register("child", Some(other_parent), 0);
+
+        set_running(parent);
+        assert!(wait_child(child).is_none());
+
+        assert_eq!(inspect(parent).unwrap().state, "running");
+        assert_eq!(scheduler_blocked_count(), 0);
+        assert_eq!(current_process(), Some(parent));
+    }
+
+    #[test]
+    fn parent_exit_cancels_wait_and_reparents_child() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        clear_scheduler();
+        let parent = register("parent", None, 0);
+        let child = register("child", Some(parent), 0);
+
+        set_running(parent);
+        assert!(wait_child(child).is_none());
+        finish(parent, ExitStatus::Exited(2));
+        finish(child, ExitStatus::Exited(4));
+
+        assert_eq!(scheduler_blocked_count(), 0);
+        assert_eq!(scheduler_runnable_count(), 0);
+        assert_eq!(find(child).unwrap().parent, None);
+    }
+
+    #[test]
+    fn repeated_yields_keep_one_queue_entry() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        clear_scheduler();
+        let pid = register("yielding", None, 0);
+        set_running(pid);
+
+        for _ in 0..32 {
+            assert!(transition(pid, ProcessState::Runnable));
+            assert_eq!(scheduler_runnable_count(), 1);
+            assert_eq!(schedule_next_process(), Some(pid));
+        }
+    }
+
+    #[test]
+    fn exit_selects_another_ready_process() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        clear_scheduler();
+        let first = register("first", None, 0);
+        let second = register("second", None, 0);
+        set_running(first);
+        set_running(second);
+
+        finish(second, ExitStatus::Faulted(crate::process::process::FaultInfo {
+            vector: 6,
+            error_code: 0,
+            fault_address: 0,
+            rip: 0x1234,
+            rsp: 0x5678,
+        }));
+
+        assert_eq!(schedule_next_process(), Some(first));
+        assert_eq!(find(second).unwrap().exit_code(), None);
+    }
+
+    #[test]
+    fn selection_discards_stale_queue_entries() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        clear_scheduler();
+        let pid = register("stale", None, 0);
+        assert!(transition(pid, ProcessState::Runnable));
+
+        TABLE.lock().get_mut(pid).unwrap().state = ProcessState::Exited;
+
+        assert_eq!(schedule_next_process(), None);
+        assert_eq!(scheduler_runnable_count(), 0);
+        assert_eq!(current_process(), None);
     }
 
     #[test]
     fn multiple_children_exit_in_different_orders() {
+        let _guard = TEST_LOCK.lock().unwrap();
         clear_scheduler();
         let parent = register("parent", None, 0);
         let child1 = register("child1", Some(parent), 0);
@@ -674,13 +1644,14 @@ mod tests {
         finish(child2, ExitStatus::Exited(2));
         finish(child1, ExitStatus::Exited(1));
         
-        // All children exited, parent should be woken
-        assert_eq!(scheduler_runnable_count(), 1);
+        // The parent did not wait, so no child exit may wake it.
+        assert_eq!(scheduler_runnable_count(), 0);
         assert_eq!(scheduler_terminal_count(), 3);
     }
 
     #[test]
     fn current_process_exits_during_scheduling() {
+        let _guard = TEST_LOCK.lock().unwrap();
         clear_scheduler();
         let p = register("exiting", None, 0);
         set_running(p);
@@ -690,11 +1661,12 @@ mod tests {
 
     #[test]
     fn timer_interrupt_during_state_transition() {
+        let _guard = TEST_LOCK.lock().unwrap();
         clear_scheduler();
         let p = register("timer", None, 0);
         set_running(p);
-        // Simulate timer interrupt: process is preempted
-        mark_ready(p);
+        // Simulate a timer-driven yield.
+        assert!(transition(p, ProcessState::Runnable));
         assert_eq!(scheduler_runnable_count(), 1);
         // Process can be scheduled again
         assert_eq!(schedule_next_process(), Some(p));
@@ -702,6 +1674,7 @@ mod tests {
 
     #[test]
     fn process_table_or_runnable_queue_reaches_capacity() {
+        let _guard = TEST_LOCK.lock().unwrap();
         clear_scheduler();
         // Fill the runnable queue to capacity
         for i in 0..16 {
@@ -709,14 +1682,14 @@ mod tests {
             set_running(p);
         }
         // The 17th process should not be enqueued
-        let p17 = register("overflow", None, 0);
-        set_running(p17);
-        // Should not exceed capacity
-        assert!(scheduler_runnable_count() <= 16);
+        assert!(super::register("overflow", None, 0).is_none());
+        assert_eq!(count(), MAX_PROCESSES);
+        assert_eq!(scheduler_runnable_count(), MAX_PROCESSES - 1);
     }
 
     #[test]
     fn no_runnable_user_process_remains() {
+        let _guard = TEST_LOCK.lock().unwrap();
         clear_scheduler();
         assert!(!has_runnable_processes());
         assert_eq!(schedule_next_process(), None);
@@ -724,20 +1697,23 @@ mod tests {
 
     #[test]
     fn scheduler_state_and_process_state_cannot_disagree() {
+        let _guard = TEST_LOCK.lock().unwrap();
         clear_scheduler();
         let p = register("consistent", None, 0);
         set_running(p);
-        // Process is running, should be in runnable queue
-        assert_eq!(scheduler_runnable_count(), 1);
+        assert_eq!(current_process(), Some(p));
+        assert_eq!(scheduler_runnable_count(), 0);
         // Exit the process
         finish(p, ExitStatus::Exited(0));
         // Process is terminal, should not be in runnable queue
         assert_eq!(scheduler_runnable_count(), 0);
         assert_eq!(scheduler_terminal_count(), 1);
+        assert_eq!(current_process(), None);
     }
 
     #[test]
     fn no_terminated_process_runs() {
+        let _guard = TEST_LOCK.lock().unwrap();
         clear_scheduler();
         let p = register("terminated", None, 0);
         set_running(p);
@@ -750,30 +1726,26 @@ mod tests {
 
     #[test]
     fn wait_child_does_not_busy_loop() {
+        let _guard = TEST_LOCK.lock().unwrap();
         clear_scheduler();
         let parent = register("parent", None, 0);
         let child = register("child", Some(parent), 0);
         set_running(parent);
-        set_running(child);
-        
-        // First wait call: child is running, should block
-        let result = wait_child(child);
-        assert!(result.is_none());
+        assert!(wait_child(child).is_none());
         assert_eq!(scheduler_blocked_count(), 1);
-        
+        set_running(child);
         // Child exits
-        finish(child, ExitStatus::Exited(0));
-        
+        finish(child, ExitStatus::Exited(17));
+        assert_eq!(schedule_next_process(), Some(parent));
         // Second wait call: child is exited, should return
         let result = wait_child(child);
-        assert!(result.is_some());
-        let (pid, status) = result.unwrap();
-        assert_eq!(pid, child);
-        assert_eq!(status, ExitStatus::Exited(0));
+        assert_eq!(result, Some((child, ExitStatus::Exited(17))));
+        assert!(wait_child(child).is_none());
     }
 
     #[test]
     fn resource_counts_return_to_baseline() {
+        let _guard = TEST_LOCK.lock().unwrap();
         clear_scheduler();
         let initial_runnable = scheduler_runnable_count();
         let initial_blocked = scheduler_blocked_count();
@@ -788,5 +1760,61 @@ mod tests {
         assert_eq!(scheduler_runnable_count(), initial_runnable);
         assert_eq!(scheduler_blocked_count(), initial_blocked);
         assert_eq!(scheduler_terminal_count(), initial_terminal);
+    }
+
+    #[test]
+    fn resource_snapshot_tracks_process_handles_and_child_status() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        clear_scheduler();
+        let parent = register("parent", None, 0);
+        let child = register("child", Some(parent), 0);
+        assert_eq!(add_open_handle(parent, 71), Ok(()));
+        finish(child, ExitStatus::Exited(12));
+
+        let snapshot = resource_snapshot();
+        assert_eq!(snapshot.active_processes, 1);
+        assert_eq!(snapshot.zombie_processes, 1);
+        assert_eq!(snapshot.open_handles, 1);
+        assert_eq!(snapshot.child_status_records, 1);
+        assert_eq!(snapshot.user_frames, 0);
+        assert_eq!(snapshot.kernel_stacks, 0);
+
+        assert_eq!(remove_open_handle(parent, 71), Ok(()));
+        assert_eq!(
+            remove_open_handle(parent, 71),
+            Err(ProcessResourceError::HandleNotOwned)
+        );
+        assert!(reap_once(child));
+        let restored = resource_snapshot();
+        assert_eq!(restored.open_handles, 0);
+        assert_eq!(restored.zombie_processes, 0);
+        assert_eq!(restored.child_status_records, 0);
+        clear_scheduler();
+    }
+
+    #[test]
+    fn failed_handle_cleanup_keeps_only_failed_handles_for_retry() {
+        let mut resources = crate::process::process::ResourceTable::empty();
+        assert!(resources.add_handle(10));
+        assert!(resources.add_handle(20));
+        let mut handles = [0; MAX_RESOURCES];
+        handles[..2].copy_from_slice(&[10, 20]);
+        let mut closed = [false; MAX_RESOURCES];
+        closed[0] = true;
+
+        assert_eq!(
+            apply_closed_handle_results(&mut resources, &handles, &closed, 2),
+            1
+        );
+        assert_eq!(resources.count, 1);
+        assert!(!resources.contains_handle(10));
+        assert!(resources.contains_handle(20));
+
+        closed[1] = true;
+        assert_eq!(
+            apply_closed_handle_results(&mut resources, &handles, &closed, 2),
+            0
+        );
+        assert_eq!(resources.count, 0);
     }
 }

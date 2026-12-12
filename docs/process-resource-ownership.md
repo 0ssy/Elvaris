@@ -1,62 +1,45 @@
-# Elvaris v1.1 — Process and Resource Ownership (Lifecycle Contract)
+# Process resource ownership
 
-Branch: v1.1-dev (from v1.0.1 @ 7bdc901). No implementation code until this contract is agreed.
+This describes the implemented process lifecycle and its current limitations.
+The related [resource accounting and limits](./resource-accounting.md) page
+lists counters, enforced capacities, and outstanding Phase 4 gates.
 
 ## Ownership
-- A process is owned by the kernel process table; userland holds only an opaque process id.
-- The address space is owned by the process; kernel borrows it only during syscall execution.
-- File descriptors are owned by the process fd table; each entry references a kernel file object with refcounts.
-- A process's parent owns the right to wait/reap it; reparent to init on parent exit.
 
-## Inheritance
-- On spawn, child inherits a copy of parent's fd table (COW references; refcounts incremented).
-- Address space is cloned (copy-on-write) from parent at spawn.
-- Environment/cwd inherited unless explicitly overridden.
+- The kernel process table owns process records; userland receives an opaque
+  process ID.
+- Each process owns its private address-space frames, execution context,
+  kernel stack, and registered filesystem handles.
+- The scheduler owns runnable entries; blocked and terminal processes are not
+  runnable.
+- A parent may wait for and reap its child. A child status is retained in the
+  zombie record until reaping.
+- Device handles are currently kernel/driver-owned, not process-owned.
 
-## Exit
-- On exit (normal or crash), process enters zombie state with exit status stored.
-- Kernel releases address space, thread stacks, and process-private resources.
-- fds are closed (refcounts decremented; objects freed when zero).
-- Parent is notified (waitable); if parent already exited, init reaps.
+## Lifecycle
 
-## Reaping
-- Parent calls wait/waitpid to collect exit status; zombie removed.
-- Unreaped zombies count against process limits.
-- init (pid 1) reaps orphaned children.
+On normal exit or a user fault, the process becomes a zombie with its status
+retained for its parent. The parent is awakened only when its wait condition
+matches that child. Reaping removes the process record, releases tracked
+address-space frames, defers execution-context destruction until safe, and
+closes remaining registered file handles. If a frame or file-handle release
+fails, the record and still-owned resource remain available for retry. Explicit
+close removes a handle from the process resource table.
 
-## Crash handling
-- Unhandled fault/panic terminates process with signaled exit status.
-- Kernel cleans up all owned resources (no leak).
-- Parent observes non-zero exit status.
+PID values are monotonic and are not reused. Process-table capacity includes
+unreaped zombies. Handle, frame-tracking, and stack limits are documented in
+[resource accounting and limits](./resource-accounting.md).
 
-## Resource limits
-- Max processes per user / system.
-- Max open fds per process.
-- Max memory (address space / committed) per process.
-- Max threads per process.
-- CPU scheduling quantum / priority bounds.
+## Known gaps
 
-## Shell observability
-- ps: pid, ppid, state, exit status, command.
-- Resource usage: memory, fd count, thread count.
-- dmesg: kernel events including process lifecycle and reaping.
+- Open handles are not inherited across spawn.
+- Working-directory inheritance and per-process working-directory ownership
+  are not implemented.
+- Parent exit detaches children; reparenting to an init process is not
+  implemented.
+- Address-space cleanup does not yet report individual frame-release failures.
+- Failure injection at every creation and cleanup boundary is not yet
+  implemented.
 
-## Native API surface (stable)
-- process_create / process_exit / process_wait / process_kill
-- process_list / process_info
-- fd_open / fd_close / fd_dup / fd_dup2
-- addr space map/unmap
-- error codes for EAGAIN, EMFILE, ENOMEM, ESRCH, ECHILD, etc.
-
-## Current implementation review (v1.0.1 baseline)
-Existing Process struct already tracks: id, parent, state, status, address_space (owned frames), resources, thread, security. ProcessState includes Created/Runnable/Running/Waiting/Exited/Faulted/Reaped. ExitStatus covers Exited/Faulted/Rejected. ResourceTable MAX_RESOURCES=8, MAX_OWNED_FRAMES=16.
-
-Gaps to address in v1.1:
-- No wait/reap API for parent; Reaped state exists but unused.
-- No fd inheritance model (ResourceTable handles are opaque; no refcount).
-- No process list syscall / ps support.
-- No resource limits enforcement.
-- No cleanup path on crash beyond finish().
-- No init reparenting.
-
-No implementation code written; contract documented first.
+These are explicit limitations, not completion claims for the roadmap's
+resource-accounting phase.

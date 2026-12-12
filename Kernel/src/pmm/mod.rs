@@ -10,25 +10,18 @@ pub mod phys_alloc;
 #[cfg(test)]
 mod tests;
 
-static PMM_ALLOCATOR: Mutex<Option<phys_alloc::PhysFrameAllocator>> = Mutex::new(None);
+static PMM_ALLOCATOR: Mutex<phys_alloc::PhysFrameAllocator> =
+    Mutex::new(phys_alloc::PhysFrameAllocator::new());
 
 pub fn init_from_memory_map(regions: &[bootloader_api::info::MemoryRegion]) -> bool {
-    let mut alloc = phys_alloc::PhysFrameAllocator::new();
-    let success = alloc.init(regions);
-    *PMM_ALLOCATOR.lock() = Some(alloc);
-    success
+    PMM_ALLOCATOR.lock().init(regions)
 }
 
 pub fn with_allocator<F, R>(f: F) -> R
 where
     F: FnOnce(&mut phys_alloc::PhysFrameAllocator) -> R,
 {
-    let mut guard = PMM_ALLOCATOR.lock();
-    if let Some(ref mut alloc) = *guard {
-        f(alloc)
-    } else {
-        panic!("PMM not initialized")
-    }
+    f(&mut PMM_ALLOCATOR.lock())
 }
 
 pub fn reserve_frame(addr: u64) {

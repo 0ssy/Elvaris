@@ -14,14 +14,12 @@
 //! 4. The arguments are written into the user data page, and the argument
 //!    vector is built on the user stack.
 //!
-//! # One window, many programs
+//! # One virtual window per address space
 //!
-//! The kernel owns exactly one user window, so only one program can be
-//! resident at a time. A program that starts another one therefore saves
-//! the window first: [`save_window`] copies the code page, the data page and
-//! the stack into the kernel heap, and [`restore_window`] writes them back
-//! when the child program ended. The caller of the child program finds
-//! itself exactly where it was.
+//! Each process maps the same user virtual window to private physical pages.
+//! The loader writes into whichever address space is active. The snapshot
+//! helpers [`save_window`] and [`restore_window`] remain available for callers
+//! that explicitly need to preserve the contents of the active window.
 //!
 //! # Limitations
 //!
@@ -68,6 +66,8 @@ pub enum LoadError {
     ArgumentsTooLarge,
     /// The kernel heap could not provide the memory the loader needs.
     OutOfMemory,
+    /// Cleanup of resources allocated while preparing or running a program failed.
+    CleanupFailed,
     /// The virtual-memory subsystem refused a change of the page-table
     /// entries.
     Mapping(MapError),
@@ -318,11 +318,7 @@ impl Drop for WindowImage {
     }
 }
 
-/// Copy the user window into the kernel heap.
-///
-/// The function is used before a program starts another one: the child
-/// program overwrites the window, and the copy holds the state of the
-/// parent until the child program ended.
+/// Copy the active user window into the kernel heap.
 pub fn save_window() -> Result<WindowImage, LoadError> {
     let block = crate::heap::alloc(WINDOW_SIZE, 16).map_err(|_| LoadError::OutOfMemory)?;
     let image = WindowImage {
@@ -360,7 +356,7 @@ pub fn save_window() -> Result<WindowImage, LoadError> {
     Ok(image)
 }
 
-/// Write a copy of the user window back into the window.
+/// Restore a previously saved copy into the active user window.
 ///
 /// The code page is made writable for the copy and read-only again
 /// afterwards, so that the program cannot change its own code.

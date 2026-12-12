@@ -1,5 +1,9 @@
+use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::sync::Arc;
+use crate::cpu::vectors::InterruptFrame;
 use crate::security::{Credentials, ROOT_UID, ROOT_GID, USER_UID, USER_GID};
+use spin::Mutex;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProcessId(pub u64);
@@ -116,15 +120,43 @@ impl ResourceTable {
         }
     }
 
-    pub fn add_handle(&mut self, handle: u32) {
+    pub fn add_handle(&mut self, handle: u32) -> bool {
+        if self.used.iter().zip(self.handles.iter()).any(|(used, current)| {
+            *used && *current == handle
+        }) {
+            return false;
+        }
         for i in 0..MAX_RESOURCES {
             if !self.used[i] {
                 self.handles[i] = handle;
                 self.used[i] = true;
                 self.count += 1;
-                break;
+                return true;
             }
         }
+        false
+    }
+
+    pub fn remove_handle(&mut self, handle: u32) -> bool {
+        let Some(index) = self
+            .used
+            .iter()
+            .zip(self.handles.iter())
+            .position(|(used, current)| *used && *current == handle)
+        else {
+            return false;
+        };
+        self.used[index] = false;
+        self.handles[index] = 0;
+        self.count -= 1;
+        true
+    }
+
+    pub fn contains_handle(&self, handle: u32) -> bool {
+        self.used
+            .iter()
+            .zip(self.handles.iter())
+            .any(|(used, current)| *used && *current == handle)
     }
 
     pub fn clear(&mut self) {
@@ -154,12 +186,14 @@ impl AddressSpace {
         }
     }
 
-    pub fn track_frame(&mut self, frame: u64) {
-        if self.owned_frames_count < MAX_OWNED_FRAMES {
-            self.owned_frames[self.owned_frames_count] = frame;
-            self.owned_frames_count += 1;
+    pub fn track_frame(&mut self, frame: u64) -> bool {
+        if self.owned_frames_count == MAX_OWNED_FRAMES {
+            return false;
         }
+        self.owned_frames[self.owned_frames_count] = frame;
+        self.owned_frames_count += 1;
         self.owned_count += 1;
+        true
     }
 }
 
@@ -168,34 +202,81 @@ pub struct ProgramDescriptor {
     pub entry: u64,
 }
 
+pub const KERNEL_STACK_SIZE: usize = 16 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct ExecutionContext {
+    frame: Box<InterruptFrame>,
+    kernel_stack: Box<[u128]>,
+    pub address_space_root: u64,
+    pub user_stack: u64,
+}
+
+impl ExecutionContext {
+    pub fn new(frame: InterruptFrame, address_space_root: u64, user_stack: u64) -> Self {
+        debug_assert_eq!(address_space_root & 0xFFF, 0);
+        let stack_words = KERNEL_STACK_SIZE / core::mem::size_of::<u128>();
+        Self {
+            frame: Box::new(frame),
+            kernel_stack: alloc::vec![0; stack_words].into_boxed_slice(),
+            address_space_root,
+            user_stack,
+        }
+    }
+
+    pub fn save_frame(&mut self, frame: &InterruptFrame) {
+        *self.frame = *frame;
+        self.user_stack = frame.rsp;
+    }
+
+    pub fn frame_ptr(&mut self) -> *mut InterruptFrame {
+        &mut *self.frame
+    }
+
+    pub fn set_return_value(&mut self, value: u64) {
+        self.frame.rax = value;
+    }
+
+    pub fn take_kernel_stack(&mut self) -> Box<[u128]> {
+        core::mem::replace(&mut self.kernel_stack, Box::new([]))
+    }
+
+    pub fn kernel_stack_top(&self) -> u64 {
+        self.kernel_stack.as_ptr() as u64 + KERNEL_STACK_SIZE as u64
+    }
+
+    pub fn kernel_stack_bytes(&self) -> usize {
+        self.kernel_stack.len() * core::mem::size_of::<u128>()
+    }
+}
+
 
 #[derive(Debug, Clone)]
 pub struct Process {
     pub id: ProcessId,
     pub name: String,
     pub parent: Option<ProcessId>,
+    /// The child this process is blocked waiting for, if any.
+    pub wait_target: Option<ProcessId>,
+    /// The matching child result is kept until the parent consumes it.
+    pub wake_result: Option<(ProcessId, ExitStatus)>,
     pub security: SecurityIdentity,
     pub state: ProcessState,
     pub status: ExitStatus,
     pub address_space: AddressSpace,
+    pub execution_context: Option<Arc<Mutex<ExecutionContext>>>,
     pub thread: UserThread,
     pub program: ProgramDescriptor,
     pub resources: ResourceTable,
     pub interrupt_stack: u64,
     pub frames_owned: u64,
     pub syscalls: u64,
+    pub started_at_tick: u64,
+    pub cpu_ticks: u64,
 }
 
 impl Process {
-    pub fn set_runnable(&mut self) {
-        self.state = ProcessState::Runnable;
-    }
-
-    pub fn set_running(&mut self) {
-        self.state = ProcessState::Running;
-    }
-
-    pub fn finish(&mut self, status: ExitStatus) {
+    pub(crate) fn finish(&mut self, status: ExitStatus) {
         self.status = status;
         self.state = match status {
             ExitStatus::Exited(_) => ProcessState::Exited,
@@ -213,18 +294,100 @@ impl Process {
     }
 
     pub const fn kernel_identity() -> SecurityIdentity {
-        SecurityIdentity { 
-            uid: ROOT_UID, 
+        SecurityIdentity {
+            uid: ROOT_UID,
             gid: ROOT_GID,
             credentials: Credentials::root(),
         }
     }
 
     pub const fn user_identity() -> SecurityIdentity {
-        SecurityIdentity { 
-            uid: USER_UID, 
+        SecurityIdentity {
+            uid: USER_UID,
             gid: USER_GID,
             credentials: Credentials::user(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AddressSpace, ExecutionContext, ResourceTable, MAX_OWNED_FRAMES, MAX_RESOURCES};
+    use crate::cpu::vectors::InterruptFrame;
+
+    #[test]
+    fn address_space_rejects_frames_beyond_its_tracking_capacity() {
+        let mut address_space = AddressSpace::new(0x1000);
+
+        for index in 0..MAX_OWNED_FRAMES {
+            assert!(address_space.track_frame((index as u64 + 1) * 0x1000));
+        }
+
+        assert!(!address_space.track_frame(0xFFFF));
+        assert_eq!(address_space.owned_frames_count, MAX_OWNED_FRAMES);
+        assert_eq!(address_space.owned_count, MAX_OWNED_FRAMES);
+    }
+
+    #[test]
+    fn execution_context_keeps_its_saved_frame_stable_and_complete() {
+        let initial_frame = InterruptFrame {
+            r15: 15,
+            r14: 14,
+            r13: 13,
+            r12: 12,
+            r11: 11,
+            r10: 10,
+            r9: 9,
+            r8: 8,
+            rdi: 7,
+            rsi: 6,
+            rbp: 5,
+            rbx: 4,
+            rdx: 3,
+            rcx: 2,
+            rax: 1,
+            vector: 128,
+            error_code: 0,
+            rip: 0x1234,
+            cs: 0x23,
+            rflags: 0x202,
+            rsp: 0x5678,
+            ss: 0x1B,
+        };
+        let mut context = ExecutionContext::new(initial_frame, 0x9000, 0x5678);
+        let frame_address = context.frame_ptr() as usize;
+
+        let resumed_frame = InterruptFrame {
+            rip: 0x4321,
+            rsp: 0x8765,
+            rax: 0xABCD,
+            ..initial_frame
+        };
+        context.save_frame(&resumed_frame);
+
+        assert_eq!(context.frame_ptr() as usize, frame_address);
+        assert_eq!(unsafe { *context.frame_ptr() }.rip, resumed_frame.rip);
+        assert_eq!(unsafe { *context.frame_ptr() }.rsp, resumed_frame.rsp);
+        assert_eq!(unsafe { *context.frame_ptr() }.rax, resumed_frame.rax);
+        assert_eq!(context.address_space_root, 0x9000);
+        assert_eq!(context.user_stack, resumed_frame.rsp);
+        assert_ne!(context.kernel_stack_top(), 0);
+    }
+
+    #[test]
+    fn resource_table_enforces_handle_limit_and_exactly_once_release() {
+        let mut resources = ResourceTable::empty();
+        for handle in 0..MAX_RESOURCES as u32 {
+            assert!(resources.add_handle(handle));
+        }
+        assert_eq!(resources.count, MAX_RESOURCES);
+        assert!(!resources.add_handle(MAX_RESOURCES as u32));
+        assert!(!resources.add_handle(0));
+        assert!(resources.remove_handle(0));
+        assert!(!resources.remove_handle(0));
+        assert!(resources.add_handle(MAX_RESOURCES as u32));
+        assert_eq!(resources.count, MAX_RESOURCES);
+        resources.clear();
+        assert_eq!(resources.count, 0);
     }
 }

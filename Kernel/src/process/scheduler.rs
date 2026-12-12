@@ -1,258 +1,177 @@
-//! Process scheduler with proper lifecycle management.
+//! Runnable-queue ownership for the process model.
 //!
-//! The scheduler maintains a runnable queue of processes and enforces
-//! state transitions. Only processes in the Runnable state may be
-//! scheduled. The scheduler ensures:
-//!
-//! - Blocked, Exited, Faulted, and Reaped processes are never scheduled.
-//! - A process is awakened exactly once.
-//! - A terminated process cannot be awakened.
-//! - wait_child blocks rather than busy-looping.
-//! - Parent is woken when a child exits.
+//! Process state lives in `process::ProcessTable`; this module owns only queue
+//! membership and the current-process identifier. Callers must validate and
+//! change process state while holding the process-table lock before mutating
+//! this queue.
 
-use alloc::collections::VecDeque;
+use core::ops::{Deref, DerefMut};
 use spin::{Mutex, MutexGuard};
 
 use crate::process::process::ProcessId;
 
-/// Maximum number of processes in the runnable queue.
-const MAX_RUNNABLE: usize = 16;
+/// The queue is bounded by the maximum process-table size.
+const MAX_RUNNABLE: usize = super::MAX_PROCESSES;
 
-/// The scheduler state.
+/// Queue and current-process bookkeeping. Process states are authoritative in
+/// the process table and are deliberately not mirrored here.
 pub struct Scheduler {
-    /// The runnable queue: only processes in the Runnable state.
-    runnable: VecDeque<ProcessId>,
-    /// The currently running process, if any.
+    runnable: [Option<ProcessId>; MAX_RUNNABLE],
+    runnable_len: usize,
     current: Option<ProcessId>,
-    /// Number of processes currently blocked (waiting).
-    blocked_count: usize,
-    /// Number of processes currently in a terminal state.
-    terminal_count: usize,
 }
 
 impl Scheduler {
-    /// Create a new, empty scheduler.
     pub const fn new() -> Self {
         Self {
-            runnable: VecDeque::new(),
+            runnable: [None; MAX_RUNNABLE],
+            runnable_len: 0,
             current: None,
-            blocked_count: 0,
-            terminal_count: 0,
         }
     }
 
-    /// Insert a process into the runnable queue.
-    ///
-    /// Returns true if the process was inserted, false if it was already
-    /// present (duplicate-entry prevention) or if the queue is full.
-    pub fn enqueue(&mut self, pid: ProcessId) -> bool {
-        if self.runnable.contains(&pid) {
+    /// Add one already-validated Ready process. Duplicate and full-queue
+    /// attempts are rejected without changing queue membership.
+    pub(super) fn enqueue(&mut self, pid: ProcessId) -> bool {
+        if self.contains(pid) || self.runnable_len >= MAX_RUNNABLE {
             return false;
         }
-        if self.runnable.len() >= MAX_RUNNABLE {
-            return false;
-        }
-        self.runnable.push_back(pid);
+        self.runnable[self.runnable_len] = Some(pid);
+        self.runnable_len += 1;
         true
     }
 
-    /// Remove a process from the runnable queue.
-    ///
-    /// Returns true if the process was present and removed.
-    pub fn dequeue(&mut self, pid: ProcessId) -> bool {
-        if let Some(pos) = self.runnable.iter().position(|&id| id == pid) {
-            self.runnable.remove(pos);
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Mark a process as blocked (remove from runnable, increment blocked count).
-    ///
-    /// Returns true if the process was in the runnable queue.
-    pub fn block(&mut self, pid: ProcessId) -> bool {
-        if self.dequeue(pid) {
-            self.blocked_count += 1;
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Wake up a blocked process by adding it to the runnable queue.
-    ///
-    /// Returns true if the process was woken, false if it was already
-    /// runnable or if the queue is full.
-    ///
-    /// A terminated process cannot be woken: this function must be called
-    /// with a process that is in the Waiting state.
-    pub fn wakeup(&mut self, pid: ProcessId) -> bool {
-        // Do not enqueue a process that is already in the queue.
-        if self.runnable.contains(&pid) {
+    /// Remove a process if it is queued.
+    pub(super) fn dequeue(&mut self, pid: ProcessId) -> bool {
+        let Some(position) = self.runnable[..self.runnable_len]
+            .iter()
+            .position(|&queued| queued == Some(pid))
+        else {
             return false;
-        }
-        if self.blocked_count > 0 {
-            self.blocked_count -= 1;
-        }
-        self.enqueue(pid)
+        };
+        self.runnable.copy_within(position + 1..self.runnable_len, position);
+        self.runnable_len -= 1;
+        self.runnable[self.runnable_len] = None;
+        true
     }
 
-    /// Mark the current process as exited/faulted.
-    ///
-    /// Removes the process from the runnable queue and increments the
-    /// terminal count.
-    pub fn exit_current(&mut self) -> Option<ProcessId> {
-        let pid = self.current.take();
-        if let Some(pid) = pid {
-            self.dequeue(pid);
-            self.terminal_count += 1;
-        }
-        pid
+    pub(super) fn contains(&self, pid: ProcessId) -> bool {
+        self.runnable[..self.runnable_len].contains(&Some(pid))
     }
 
-    /// Mark the current process as faulted.
-    ///
-    /// Same as exit_current but for faulted processes.
-    pub fn fault_current(&mut self) -> Option<ProcessId> {
-        self.exit_current()
-    }
-
-    /// Reap a process: remove it from all scheduler state.
-    ///
-    /// Returns true if the process was in the terminal count.
-    pub fn reap(&mut self, pid: ProcessId) -> bool {
+    /// Detach a process from scheduling, clearing it as current when needed.
+    pub(super) fn detach(&mut self, pid: ProcessId) {
         self.dequeue(pid);
-        if self.terminal_count > 0 {
-            self.terminal_count -= 1;
-            true
-        } else {
-            false
+        if self.current == Some(pid) {
+            self.current = None;
         }
     }
 
-    /// Select the next runnable process to run.
-    ///
-    /// Returns the process ID of the next process, or None if there are
-    /// no runnable processes.
-    pub fn pick_next(&mut self) -> Option<ProcessId> {
-        self.runnable.pop_front()
+    /// Take the next queue entry. The process-table owner must validate its
+    /// state before allowing it to run; stale entries are skipped there.
+    pub(super) fn pick_next(&mut self) -> Option<ProcessId> {
+        if self.runnable_len == 0 {
+            return None;
+        }
+        let next = self.runnable[0].take();
+        self.runnable.copy_within(1..self.runnable_len, 0);
+        self.runnable_len -= 1;
+        self.runnable[self.runnable_len] = None;
+        next
     }
 
-    /// Set the current running process.
-    pub fn set_current(&mut self, pid: Option<ProcessId>) {
+    pub(super) fn set_current(&mut self, pid: Option<ProcessId>) {
         self.current = pid;
     }
 
-    /// Get the current running process.
-    pub fn current(&self) -> Option<ProcessId> {
+    pub(super) fn current(&self) -> Option<ProcessId> {
         self.current
     }
 
-    /// Number of processes in the runnable queue.
-    pub fn runnable_count(&self) -> usize {
-        self.runnable.len()
+    pub(super) fn runnable_count(&self) -> usize {
+        self.runnable_len
     }
 
-    /// Number of blocked processes.
-    pub fn blocked_count(&self) -> usize {
-        self.blocked_count
-    }
-
-    /// Number of terminal processes.
-    pub fn terminal_count(&self) -> usize {
-        self.terminal_count
-    }
-
-    /// Total number of processes tracked by the scheduler.
-    pub fn total_count(&self) -> usize {
-        self.runnable.len() + self.blocked_count + self.terminal_count
-    }
-
-    /// Check if there are any runnable processes.
-    pub fn has_runnable(&self) -> bool {
-        !self.runnable.is_empty()
-    }
-
-    /// Clear all scheduler state. Used in tests.
-    pub fn clear(&mut self) {
-        self.runnable.clear();
+    pub(super) fn clear(&mut self) {
+        self.runnable.fill(None);
+        self.runnable_len = 0;
         self.current = None;
-        self.blocked_count = 0;
-        self.terminal_count = 0;
     }
 }
 
-/// The global scheduler instance.
 static SCHEDULER: Mutex<Scheduler> = Mutex::new(Scheduler::new());
 
-/// Lock the scheduler.
-pub fn lock() -> MutexGuard<'static, Scheduler> {
-    SCHEDULER.lock()
+pub(super) struct SchedulerGuard {
+    guard: Option<MutexGuard<'static, Scheduler>>,
+    interrupts_enabled: bool,
 }
 
-/// Enqueue a process.
-pub fn enqueue_process(pid: ProcessId) -> bool {
-    lock().enqueue(pid)
+impl Deref for SchedulerGuard {
+    type Target = Scheduler;
+
+    fn deref(&self) -> &Self::Target {
+        self.guard.as_deref().expect("scheduler guard released")
+    }
 }
 
-/// Dequeue a process.
-pub fn dequeue_process(pid: ProcessId) -> bool {
-    lock().dequeue(pid)
+impl DerefMut for SchedulerGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard.as_deref_mut().expect("scheduler guard released")
+    }
 }
 
-/// Block the current process.
-pub fn block_current(pid: ProcessId) -> bool {
-    lock().block(pid)
+impl Drop for SchedulerGuard {
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        #[cfg(target_os = "none")]
+        crate::cpu::restore_interrupts(self.interrupts_enabled);
+    }
 }
 
-/// Wake up a process.
-pub fn wakeup_process(pid: ProcessId) -> bool {
-    lock().wakeup(pid)
+pub(super) fn lock() -> SchedulerGuard {
+    // A local timer must not re-enter this lock while it is held. Nested
+    // guards restore the interrupt-enable state they observed.
+    #[cfg(target_os = "none")]
+    let interrupts_enabled = crate::cpu::disable_interrupts();
+    #[cfg(not(target_os = "none"))]
+    let interrupts_enabled = false;
+    let guard = SCHEDULER.lock();
+    SchedulerGuard {
+        guard: Some(guard),
+        interrupts_enabled,
+    }
 }
 
-/// Exit the current process.
-pub fn exit_current_process() -> Option<ProcessId> {
-    lock().exit_current()
-}
-
-/// Reap a process.
-pub fn reap_process(pid: ProcessId) -> bool {
-    lock().reap(pid)
-}
-
-/// Pick the next runnable process.
-pub fn schedule_next() -> Option<ProcessId> {
-    lock().pick_next()
-}
-
-/// Number of runnable processes.
-pub fn runnable_count() -> usize {
-    lock().runnable_count()
-}
-
-/// Number of blocked processes.
-pub fn blocked_count() -> usize {
-    lock().blocked_count()
-}
-
-/// Number of terminal processes.
-pub fn terminal_count() -> usize {
-    lock().terminal_count()
-}
-
-/// Check if there are any runnable processes.
-pub fn has_runnable() -> bool {
-    lock().has_runnable()
-}
-
-/// Total number of processes tracked by the scheduler.
-pub fn total_count() -> usize {
-    lock().total_count()
-}
-
-/// Clear the scheduler. Used in tests.
 #[cfg(test)]
-pub fn clear_scheduler() {
+pub(super) fn clear_scheduler() {
     lock().clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ready_queue_rejects_duplicates_and_missing_removals() {
+        let mut scheduler = Scheduler::new();
+        let pid = ProcessId(1);
+
+        assert!(scheduler.enqueue(pid));
+        assert!(!scheduler.enqueue(pid));
+        assert!(!scheduler.dequeue(ProcessId(2)));
+        assert_eq!(scheduler.runnable_count(), 1);
+        assert_eq!(scheduler.pick_next(), Some(pid));
+        assert_eq!(scheduler.pick_next(), None);
+    }
+
+    #[test]
+    fn ready_queue_rejects_entries_after_capacity() {
+        let mut scheduler = Scheduler::new();
+        for id in 1..=MAX_RUNNABLE as u64 {
+            assert!(scheduler.enqueue(ProcessId(id)));
+        }
+
+        assert!(!scheduler.enqueue(ProcessId(MAX_RUNNABLE as u64 + 1)));
+        assert_eq!(scheduler.runnable_count(), MAX_RUNNABLE);
+    }
 }
