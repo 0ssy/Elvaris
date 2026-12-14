@@ -542,6 +542,7 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
 
     // Signal successful boot to the host via the QEMU debugcon device, then
     // halt. This is development-only; see exit.rs.
+    unsafe { serial::flush() };
     unsafe { exit::exit(exit::EXIT_SUCCESS) };
 
     // Halt. No scheduling, no subsystems yet.

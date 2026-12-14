@@ -81,6 +81,25 @@ const COM1_LINE_STATUS: u16 = 0x3F8 + 5;
 /// Bit of the line status register that says a received byte is waiting.
 const LINE_STATUS_DATA_READY: u8 = 0x01;
 
+/// Bit of the line status register that says the transmitter can accept a byte.
+const LINE_STATUS_TRANSMITTER_EMPTY: u8 = 0x20;
+
+/// Bit of the line status register that says the transmitter is fully empty.
+const LINE_STATUS_TRANSMITTER_IDLE: u8 = 0x40;
+
+/// Wait until every byte previously written to COM1 has left the transmitter.
+///
+/// The final serial diagnostics must be fully transmitted before QEMU receives
+/// the debug-exit signal; otherwise QEMU can close the serial socket while the
+/// last bytes are still in the UART.
+pub unsafe fn flush() {
+    unsafe {
+        while read_port(COM1_LINE_STATUS) & LINE_STATUS_TRANSMITTER_IDLE == 0 {
+            core::hint::spin_loop();
+        }
+    }
+}
+
 /// Read a byte from COM1 if one is waiting.
 ///
 /// Returns `None` when the receive buffer is empty. The function never
@@ -119,6 +138,9 @@ unsafe fn read_port(port: u16) -> u8 {
 /// Write a byte to an I/O port.
 unsafe fn write_port(port: u16, value: u8) {
     unsafe {
+        while read_port(COM1_LINE_STATUS) & LINE_STATUS_TRANSMITTER_EMPTY == 0 {
+            core::hint::spin_loop();
+        }
         core::arch::asm!(
             "out dx, al",
             in("dx") port,

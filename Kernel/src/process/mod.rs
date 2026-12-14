@@ -531,6 +531,20 @@ pub fn find_mut(pid: ProcessId) -> Option<()> {
     }
 }
 
+fn collect_open_handles(
+    resources: &crate::process::process::ResourceTable,
+) -> ([u32; MAX_RESOURCES], usize) {
+    let mut handles = [0; MAX_RESOURCES];
+    let mut count = 0;
+    for (index, handle) in resources.handles.iter().enumerate() {
+        if resources.used[index] {
+            handles[count] = *handle;
+            count += 1;
+        }
+    }
+    (handles, count)
+}
+
 fn apply_closed_handle_results(
     resources: &mut crate::process::process::ResourceTable,
     handles: &[u32; MAX_RESOURCES],
@@ -552,28 +566,21 @@ fn apply_closed_handle_results(
 pub fn reap(pid: ProcessId) -> bool {
     let _reap_guard = REAP_LOCK.lock();
     let mut table = TABLE.lock();
-    let Some(index) = table.processes.iter().position(|process| process.id == pid) else {
+    let Some(process_index) = table.processes.iter().position(|process| process.id == pid) else {
         return false;
     };
     if !matches!(
-        table.processes[index].state,
+        table.processes[process_index].state,
         ProcessState::Exited | ProcessState::Faulted
     ) {
         return false;
     }
-    if table.processes[index].address_space.owned_frames_count > 0
-        && table.processes[index].address_space.cleanup(0) > 0
+    if table.processes[process_index].address_space.owned_frames_count > 0
+        && table.processes[process_index].address_space.cleanup(0) > 0
     {
         return false;
     }
-    let mut handles = [0; MAX_RESOURCES];
-    let mut handle_count = 0;
-    for (index, handle) in table.processes[index].resources.handles.iter().enumerate() {
-        if table.processes[index].resources.used[index] {
-            handles[handle_count] = *handle;
-            handle_count += 1;
-        }
-    }
+    let (handles, handle_count) = collect_open_handles(&table.processes[process_index].resources);
     drop(table);
 
     let mut closed = [false; MAX_RESOURCES];
@@ -595,11 +602,11 @@ pub fn reap(pid: ProcessId) -> bool {
     }
 
     let mut table = TABLE.lock();
-    let Some(index) = table.processes.iter().position(|process| process.id == pid) else {
+    let Some(process_index) = table.processes.iter().position(|process| process.id == pid) else {
         return false;
     };
     let failed_closes = apply_closed_handle_results(
-        &mut table.processes[index].resources,
+        &mut table.processes[process_index].resources,
         &handles,
         &closed,
         handle_count,
@@ -614,7 +621,7 @@ pub fn reap(pid: ProcessId) -> bool {
     }
 
     let mut deferred = DEFERRED_CONTEXTS.lock();
-    let deferred_slot = if table.processes[index].execution_context.is_some() {
+    let deferred_slot = if table.processes[process_index].execution_context.is_some() {
         let Some(slot) = deferred.iter().position(Option::is_none) else {
             unsafe {
                 serial::write_str("Elvaris kernel: resource: deferred context capacity exhausted\r\n");
@@ -625,7 +632,7 @@ pub fn reap(pid: ProcessId) -> bool {
     } else {
         None
     };
-    let mut process = table.processes.remove(index);
+    let mut process = table.processes.remove(process_index);
     if let Some(slot) = deferred_slot {
         deferred[slot] = process.execution_context.take();
     }
@@ -1790,6 +1797,19 @@ mod tests {
         assert_eq!(restored.zombie_processes, 0);
         assert_eq!(restored.child_status_records, 0);
         clear_scheduler();
+    }
+
+    #[test]
+    fn reap_collects_all_owned_handles_without_index_aliasing() {
+        let mut resources = crate::process::process::ResourceTable::empty();
+        assert!(resources.add_handle(10));
+        assert!(resources.add_handle(20));
+        assert!(resources.add_handle(30));
+
+        let (handles, count) = collect_open_handles(&resources);
+
+        assert_eq!(count, 3);
+        assert_eq!(&handles[..count], &[10, 20, 30]);
     }
 
     #[test]

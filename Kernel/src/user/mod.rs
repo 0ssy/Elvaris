@@ -280,7 +280,15 @@ fn userland_resource_baseline() -> UserlandResourceBaseline {
 fn verify_userland_resource_baseline(expected: UserlandResourceBaseline) {
     crate::process::release_deferred_kernel_stacks();
     let actual = userland_resource_baseline();
-    if actual != expected {
+    // The process table's backing Vec may retain capacity after the last
+    // process is removed. The resulting global heap usage is not process-owned
+    // and is explicitly excluded from ResourceSnapshot ownership accounting.
+    // Keep every process/resource field strict, but normalize those two global
+    // allocator fields before comparing the snapshots.
+    let mut comparable_actual = actual;
+    comparable_actual.snapshot.heap_capacity_bytes = expected.snapshot.heap_capacity_bytes;
+    comparable_actual.snapshot.heap_used_bytes = expected.snapshot.heap_used_bytes;
+    if comparable_actual != expected {
         unsafe {
             serial::write_str("Elvaris kernel: resource: userland baseline mismatch expected=");
             serial::write_fmt(core::format_args!("{:?}", expected));
