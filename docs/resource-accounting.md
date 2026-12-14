@@ -1,7 +1,8 @@
 # Resource accounting and limits
 
-This document records the current x86-64 kernel behavior. It does not mark
-Phase 4 complete: cleanup-failure injection and several ownership gaps remain.
+This document records the current x86-64 kernel behavior. Phase 4 is in
+progress; cleanup-failure injection and several ownership gaps remain. The
+ordered implementation contract is in [phase4-resource-accounting.md](./phase4-resource-accounting.md).
 
 ## Snapshot
 
@@ -58,6 +59,11 @@ allocation budget. Device handles are not exposed as process-owned resources,
 and working-directory ownership is not implemented.
 
 ## Verification and remaining Phase 4 gates
+
+The first Phase 4 slice hardens `ResourceTable`: duplicate handle registration
+now has a distinct error from table capacity, occupied slots must be unique,
+the stored count must match occupancy, unused slots are cleared, and host tests
+exercise insertion, duplicate rejection, exact-once removal, and clearing.
 
 The current process unit tests cover handle-table capacity and duplicate
 protection, process resource snapshots, child-status cleanup, failed-frame

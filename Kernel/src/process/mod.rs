@@ -14,7 +14,9 @@ use core::ops::{Deref, DerefMut};
 use spin::{Mutex, MutexGuard};
 
 use crate::fs::FileSystem;
-use crate::process::process::{ExecutionContext, Process, ProcessId, MAX_RESOURCES};
+use crate::process::process::{
+    ExecutionContext, Process, ProcessId, ResourceTableInsertError, MAX_RESOURCES,
+};
 use crate::serial;
 
 pub use crate::process::process::{
@@ -280,6 +282,7 @@ pub fn install_address_space(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcessResourceError {
     ProcessNotFound,
+    DuplicateHandle,
     HandleLimit,
     HandleNotOwned,
 }
@@ -289,10 +292,12 @@ pub fn add_open_handle(pid: ProcessId, handle: u32) -> Result<(), ProcessResourc
     let process = table
         .get_mut(pid)
         .ok_or(ProcessResourceError::ProcessNotFound)?;
-    if process.resources.add_handle(handle) {
-        Ok(())
-    } else {
-        Err(ProcessResourceError::HandleLimit)
+    match process.resources.try_add_handle(handle) {
+        Ok(()) => Ok(()),
+        Err(ResourceTableInsertError::Duplicate) => {
+            Err(ProcessResourceError::DuplicateHandle)
+        }
+        Err(ResourceTableInsertError::Capacity) => Err(ProcessResourceError::HandleLimit),
     }
 }
 
@@ -313,6 +318,13 @@ pub fn owns_open_handle(pid: ProcessId, handle: u32) -> bool {
         .lock()
         .get(pid)
         .is_some_and(|process| process.resources.contains_handle(handle))
+}
+
+pub fn process_resource_table_is_consistent(pid: ProcessId) -> bool {
+    TABLE
+        .lock()
+        .get(pid)
+        .is_some_and(|process| process.resources.is_consistent())
 }
 
 /// Save a process's complete interrupt return frame.
@@ -1796,6 +1808,25 @@ mod tests {
         assert_eq!(restored.open_handles, 0);
         assert_eq!(restored.zombie_processes, 0);
         assert_eq!(restored.child_status_records, 0);
+        clear_scheduler();
+    }
+
+    #[test]
+    fn duplicate_handle_registration_preserves_process_accounting() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        clear_scheduler();
+        let pid = register("duplicate-handle", None, 0);
+
+        assert_eq!(add_open_handle(pid, 91), Ok(()));
+        assert_eq!(
+            add_open_handle(pid, 91),
+            Err(ProcessResourceError::DuplicateHandle)
+        );
+        assert_eq!(resource_usage(pid).unwrap().0, 1);
+        assert!(process_resource_table_is_consistent(pid));
+        assert_eq!(remove_open_handle(pid, 91), Ok(()));
+        finish(pid, ExitStatus::Exited(0));
+        assert!(reap_once(pid));
         clear_scheduler();
     }
 

@@ -339,6 +339,10 @@ fn open(frame: &mut InterruptFrame) {
             close_untracked_handle(handle);
             frame.rax = failure(error::NOT_FOUND);
         }
+        Err(process::ProcessResourceError::DuplicateHandle) => {
+            close_untracked_handle(handle);
+            frame.rax = failure(error::INVALID_ARGUMENT);
+        }
         Err(process::ProcessResourceError::HandleNotOwned) => {
             close_untracked_handle(handle);
             frame.rax = failure(error::INVALID_ARGUMENT);
