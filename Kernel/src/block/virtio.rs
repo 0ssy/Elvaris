@@ -105,18 +105,46 @@ impl VirtioBlockDevice {
             .allocate_frames(pages as usize)
             .map_err(VirtioError::MappingFailed)?;
         let (descriptor, available, used) = queue_layout(memory, size);
-        let notify = transport.setup_queue(0, descriptor, available, used)?;
+        // The device reaches the queue through physical addresses, but the
+        // processor writes it through the direct map of physical memory.
+        let direct = crate::vmm::physical_memory_offset();
+        // The frames may hold whatever the machine left behind. The device
+        // reads the available and used rings as soon as the queue is
+        // enabled, so they have to start empty and the descriptor table has
+        // to start empty as well.
+        // SAFETY: the frames were just allocated for this queue, are not
+        // used by anything else, and cover the whole queue.
+        unsafe {
+            core::ptr::write_bytes(
+                (memory + direct) as *mut u8,
+                0,
+                (pages as u64 * PAGE_SIZE) as usize,
+            );
+        }
+        let notify = transport.setup_queue(0, size, descriptor, available, used)?;
 
         // The buffer of the requests holds the header, the data, and the
         // status of the request. It fits in one page.
         let request = mapper
             .allocate_frames(1)
             .map_err(VirtioError::MappingFailed)?;
+        // SAFETY: the frame was just allocated for the buffer of the
+        // requests, and the whole buffer is inside it.
+        unsafe {
+            core::ptr::write_bytes((request + direct) as *mut u8, 0, PAGE_SIZE as usize);
+        }
 
         transport.set_ready();
 
         Ok(VirtioBlockDevice {
-            queue: Queue::new(0, descriptor, available, used, notify, size),
+            queue: Queue::new(
+                0,
+                descriptor + direct,
+                available + direct,
+                used + direct,
+                notify,
+                size,
+            ),
             blocks,
             request,
             read_only: transport.has_feature(FEATURE_RO),
@@ -220,14 +248,9 @@ impl VirtioBlockDevice {
         }
         self.write_header(REQUEST_FLUSH, 0);
 
-        let used_length = self.queue
-            .submit(
-                self.request + HEADER_OFFSET,
-                self.request + DATA_OFFSET,
-                0,
-                false,
-                self.request + STATUS_OFFSET,
-            )
+        let used_length = self
+            .queue
+            .submit_without_data(self.request + HEADER_OFFSET, self.request + STATUS_OFFSET)
             .map_err(|_| BlockError::IoError)?;
         if used_length != 1 {
             return Err(BlockError::IoError);

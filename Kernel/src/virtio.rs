@@ -142,6 +142,9 @@ const DEVICE_MEMORY_SLOT: u64 = 0x0010_0000;
 /// The number of spins the driver waits for the device before it gives up.
 const COMPLETION_SPINS: u64 = 50_000_000;
 
+/// Upper bound of the spin loop that waits for the device to accept a reset.
+const RESET_SPINS: u64 = 50_000_000;
+
 /// The errors the driver reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VirtioError {
@@ -163,6 +166,8 @@ pub enum VirtioError {
     InvalidCompletion,
     /// A previous request timed out or completed incorrectly; the queue is unusable.
     QueueFailed,
+    /// The device did not acknowledge a reset within the bound.
+    ResetTimeout,
 }
 
 /// The modern interface of a virtio device.
@@ -287,6 +292,21 @@ impl Transport {
 
         // The features decide whether the device speaks the modern
         // interface at all.
+        // Reset the device before the driver negotiates with it. Firmware may
+        // have used the device already (a boot disk is read by the boot
+        // loader), so the device may be in the driver-ready state with stale
+        // queue state. Writing zero and waiting for the device to acknowledge
+        // the reset gives the driver a defined starting point.
+        transport.set_status(0);
+        let mut spins = 0u64;
+        while transport.status() != 0 {
+            spins += 1;
+            if spins > RESET_SPINS {
+                return Err(VirtioError::ResetTimeout);
+            }
+            core::hint::spin_loop();
+        }
+
         let features = transport.read_features();
         if features & FEATURE_VERSION_1 == 0 {
             return Err(VirtioError::NoModernInterface);
@@ -359,11 +379,13 @@ impl Transport {
         unsafe { core::ptr::write_volatile(self.common.add(offset) as *mut u32, value) }
     }
 
-    /// Write eight bytes of the common configuration.
-    fn write64(&self, offset: usize, value: u64) {
-        // SAFETY: the common configuration is mapped into the memory of
-        // the kernel, and the offset is inside the structure.
-        unsafe { core::ptr::write_volatile(self.common.add(offset) as *mut u64, value) }
+    /// Write eight bytes of the common configuration as two 32-bit writes.
+    ///
+    /// The device exposes 64-bit fields as a pair of 32-bit registers, so a
+    /// single 64-bit store is not portable across devices and buses.
+    fn write64_split(&self, offset: usize, value: u64) {
+        self.write32(offset, value as u32);
+        self.write32(offset + 4, (value >> 32) as u32);
     }
 
     /// The status of the device.
@@ -425,14 +447,22 @@ impl Transport {
     pub fn setup_queue(
         &self,
         index: u16,
+        size: u16,
         descriptor: u64,
         available: u64,
         used: u64,
     ) -> Result<u64, VirtioError> {
         self.write16(OFFSET_QUEUE_SELECT, index);
-        self.write64(OFFSET_QUEUE_DESC, descriptor);
-        self.write64(OFFSET_QUEUE_DRIVER, available);
-        self.write64(OFFSET_QUEUE_DEVICE, used);
+        // The driver has to write the queue size it uses. The size the
+        // device reports is only the largest size it accepts, and a device
+        // that never receives a size treats the queue as empty.
+        self.write16(OFFSET_QUEUE_SIZE, size);
+        // The addresses of the parts of the queue are 64 bits wide, but the
+        // device exposes each as two 32-bit registers. The low half goes
+        // first, then the high half.
+        self.write64_split(OFFSET_QUEUE_DESC, descriptor);
+        self.write64_split(OFFSET_QUEUE_DRIVER, available);
+        self.write64_split(OFFSET_QUEUE_DEVICE, used);
         self.write16(OFFSET_QUEUE_VECTOR, 0xFFFF);
         self.write16(OFFSET_QUEUE_ENABLE, 1);
 
@@ -576,10 +606,27 @@ impl Queue {
         device_writes_data: bool,
         status: u64,
     ) -> Result<u32, VirtioError> {
+        self.submit_chain(header, Some((data, data_length, device_writes_data)), status)
+    }
+
+    /// Submit a request without a data buffer, for example a flush.
+    ///
+    /// The chain holds the header and the status only: a device must never
+    /// receive a zero-length data descriptor.
+    pub fn submit_without_data(&self, header: u64, status: u64) -> Result<u32, VirtioError> {
+        self.submit_chain(header, None, status)
+    }
+
+    fn submit_chain(
+        &self,
+        header: u64,
+        data: Option<(u64, u32, bool)>,
+        status: u64,
+    ) -> Result<u32, VirtioError> {
         if self.failed.load(Ordering::Acquire) {
             return Err(VirtioError::QueueFailed);
         }
-        if self.size < 3 {
+        if self.size < if data.is_some() { 3 } else { 2 } {
             return Err(VirtioError::QueueTooSmall);
         }
         let index = self.next_available.load(Ordering::Relaxed) % self.size;
@@ -587,9 +634,16 @@ impl Queue {
         // request, so only one request is on its way at a time. The three
         // descriptors of the request are the first three of the table.
         self.write_descriptor(0, header, 16, DESCRIPTOR_NEXT, 1);
-        let data_flags = DESCRIPTOR_NEXT | if device_writes_data { DESCRIPTOR_WRITE } else { 0 };
-        self.write_descriptor(1, data, data_length, data_flags, 2);
-        self.write_descriptor(2, status, 1, DESCRIPTOR_WRITE, 0);
+        let status_index = match data {
+            Some((data, data_length, device_writes_data)) => {
+                let data_flags =
+                    DESCRIPTOR_NEXT | if device_writes_data { DESCRIPTOR_WRITE } else { 0 };
+                self.write_descriptor(1, data, data_length, data_flags, 2);
+                2
+            }
+            None => 1,
+        };
+        self.write_descriptor(status_index, status, 1, DESCRIPTOR_WRITE, 0);
 
         // The descriptor has to be in place before the device is told about
         // it.
