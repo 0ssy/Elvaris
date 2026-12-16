@@ -305,9 +305,12 @@ impl Transport {
             return Err(VirtioError::NoModernInterface);
         }
         let accepted = FEATURE_VERSION_1 | (features & wanted);
+        // Virtio requires ACKNOWLEDGE and DRIVER before the driver writes
+        // its feature selection, then FEATURES_OK after the selection.
+        transport.set_status(STATUS_ACKNOWLEDGE);
+        transport.set_status(STATUS_ACKNOWLEDGE | STATUS_DRIVER);
         transport.write_features(accepted);
         transport.negotiated_features = accepted;
-        transport.set_status(STATUS_ACKNOWLEDGE | STATUS_DRIVER);
         transport.set_status(STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK);
         if transport.status() & STATUS_FEATURES_OK == 0 {
             transport.set_status(STATUS_FAILED);
