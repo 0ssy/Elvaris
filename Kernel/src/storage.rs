@@ -208,9 +208,13 @@ fn open_data_disk(mapper: &mut Mapper) -> Result<Option<MemFs>, FsError> {
 ///
 /// A disk that holds one is the disk the machine boots from.
 fn holds_partition_table(device: &crate::block::virtio::VirtioBlockDevice) -> bool {
+    // GPT places its signature at byte zero of logical block 1. The
+    // signature is eight bytes long; reading it from block 0 at offset
+    // 0x200 would index beyond a 512-byte sector.
     let mut block = [0u8; BLOCK_SIZE];
-    if device.read_block(0, &mut block).is_err() {
-        return false;
+    if device.read_block(1, &mut block).is_err() {
+        // If we cannot identify the boot medium, do not risk mounting over it.
+        return true;
     }
-    &block[0x200..0x206] == PARTITION_TABLE
+    &block[..PARTITION_TABLE.len()] == PARTITION_TABLE
 }
