@@ -10,6 +10,10 @@
 //! 3. The child program runs until it ends.
 //! 4. The child address space is released, and the caller resumes.
 //!
+//! Helper accessors/entry points are retained for host tests and staged exec
+//! flows; unused items in the kernel binary are intentional.
+#![allow(dead_code)]
+//!
 //! # The stack of the events
 //!
 //! The processor switches to the stack of the task state segment whenever an

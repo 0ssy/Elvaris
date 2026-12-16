@@ -1,0 +1,64 @@
+
+name: Elvaris CI
+
+on:
+  push:
+    branches:
+      - v1.1-dev
+  pull_request:
+    branches:
+      - v1.1-dev
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: elvaris-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build and QEMU tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out Elvaris
+        uses: actions/checkout@v4
+
+      - name: Install QEMU and UEFI firmware
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 ovmf
+
+          mkdir -p ovmf-x86_64
+
+          if [ -f /usr/share/OVMF/OVMF_CODE.fd ]; then
+            cp /usr/share/OVMF/OVMF_CODE.fd ovmf-x86_64/OVMF_CODE.fd
+            cp /usr/share/OVMF/OVMF_VARS.fd ovmf-x86_64/OVMF_VARS.fd
+          elif [ -f /usr/share/OVMF/OVMF_CODE_4M.fd ]; then
+            cp /usr/share/OVMF/OVMF_CODE_4M.fd ovmf-x86_64/OVMF_CODE.fd
+            cp /usr/share/OVMF/OVMF_VARS_4M.fd ovmf-x86_64/OVMF_VARS.fd
+          else
+            echo "OVMF firmware files were not found."
+            exit 1
+          fi
+
+          qemu-system-x86_64 --version
+          ls -lh ovmf-x86_64/
+
+      - name: Install Rust nightly
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          targets: x86_64-unknown-none
+          components: rust-src, llvm-tools-preview
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Elvaris UEFI image
+        run: cargo build -p os
+
+      - name: Run all workspace tests, including QEMU tests
+        run: cargo test --workspace -- --test-threads=1
