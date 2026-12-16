@@ -173,6 +173,8 @@ pub struct Transport {
     device_config: *const u8,
     /// The number of virtqueues of the device.
     queue_count: u16,
+    /// The feature bits accepted by both the device and this driver.
+    negotiated_features: u64,
     /// The capability that describes the register of the notifications.
     notify_capability: crate::pci::Capability,
     /// The base address of the register of every base address register.
@@ -245,6 +247,7 @@ impl Transport {
             common: core::ptr::null_mut(),
             device_config: core::ptr::null(),
             queue_count: 0,
+            negotiated_features: 0,
             notify_capability: notify_cap,
             bars: [0; 6],
             device_base: DEVICE_MEMORY_BASE + slot as u64 * DEVICE_MEMORY_SLOT,
@@ -303,6 +306,7 @@ impl Transport {
         }
         let accepted = FEATURE_VERSION_1 | (features & wanted);
         transport.write_features(accepted);
+        transport.negotiated_features = accepted;
         transport.set_status(STATUS_ACKNOWLEDGE | STATUS_DRIVER);
         transport.set_status(STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK);
         if transport.status() & STATUS_FEATURES_OK == 0 {
@@ -393,6 +397,11 @@ impl Transport {
             let half = (features >> (select * 32)) as u32;
             self.write32(OFFSET_DRIVER_FEATURE, half);
         }
+    }
+
+    /// Whether a feature was successfully negotiated with the device.
+    pub fn has_feature(&self, feature: u64) -> bool {
+        self.negotiated_features & feature == feature
     }
 
     /// The number of virtqueues of the device.
