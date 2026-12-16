@@ -624,8 +624,10 @@ impl Queue {
         }
 
         // Wait for the device to finish the request.
+        let last_used = self.last_used.load(Ordering::Relaxed);
+        let expected_used = last_used.wrapping_add(1);
         let mut spins = 0u64;
-        while self.used_index() == self.last_used.load(Ordering::Relaxed) {
+        while self.used_index() == last_used {
             spins += 1;
             if spins > COMPLETION_SPINS {
                 self.failed.store(true, Ordering::Release);
@@ -634,10 +636,13 @@ impl Queue {
             core::hint::spin_loop();
         }
         fence(Ordering::SeqCst);
+        if self.used_index() != expected_used {
+            self.failed.store(true, Ordering::Release);
+            return Err(VirtioError::InvalidCompletion);
+        }
 
         // The entry of the used ring names the descriptor the device has
         // finished and the number of bytes it has written.
-        let last_used = self.last_used.load(Ordering::Relaxed);
         let entry = self.used
             + USED_HEADER_SIZE
             + (last_used % self.size) as u64 * USED_ENTRY_SIZE;
