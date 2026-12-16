@@ -36,7 +36,7 @@
 //!   of the interface. The older interface of the transitional devices is
 //!   not supported.
 
-use core::sync::atomic::{AtomicU16, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU16, Ordering, fence};
 
 use crate::pci::Device;
 use crate::vmm::mapper::{MapError, Mapper};
@@ -157,6 +157,12 @@ pub enum VirtioError {
     MappingFailed(MapError),
     /// The device did not finish the request in time.
     Timeout,
+    /// The device offered a queue too small for a block request.
+    QueueTooSmall,
+    /// The device completed a request with an invalid descriptor identifier.
+    InvalidCompletion,
+    /// A previous request timed out or completed incorrectly; the queue is unusable.
+    QueueFailed,
 }
 
 /// The modern interface of a virtio device.
@@ -479,6 +485,8 @@ pub struct Queue {
     next_available: AtomicU16,
     /// The number of the last descriptor the device has finished.
     last_used: AtomicU16,
+    /// A timed-out or malformed request makes reuse unsafe until the device is reset.
+    failed: AtomicBool,
 }
 
 impl Queue {
@@ -503,6 +511,7 @@ impl Queue {
             size,
             next_available: AtomicU16::new(0),
             last_used: AtomicU16::new(0),
+            failed: AtomicBool::new(false),
         }
     }
 
@@ -561,6 +570,12 @@ impl Queue {
         device_writes_data: bool,
         status: u64,
     ) -> Result<u32, VirtioError> {
+        if self.failed.load(Ordering::Acquire) {
+            return Err(VirtioError::QueueFailed);
+        }
+        if self.size < 3 {
+            return Err(VirtioError::QueueTooSmall);
+        }
         let index = self.next_available.load(Ordering::Relaxed) % self.size;
         // The driver waits for the device before it offers the next
         // request, so only one request is on its way at a time. The three
@@ -604,6 +619,7 @@ impl Queue {
         while self.used_index() == self.last_used.load(Ordering::Relaxed) {
             spins += 1;
             if spins > COMPLETION_SPINS {
+                self.failed.store(true, Ordering::Release);
                 return Err(VirtioError::Timeout);
             }
             core::hint::spin_loop();
@@ -618,7 +634,15 @@ impl Queue {
             + (last_used % self.size) as u64 * USED_ENTRY_SIZE;
         // SAFETY: the used ring is in memory the device writes, and the
         // entry is inside the ring.
-        let length = unsafe { core::ptr::read_volatile(entry as *const u32) };
+        let completed_descriptor = unsafe { core::ptr::read_volatile(entry as *const u32) };
+        let length = unsafe { core::ptr::read_volatile((entry + 4) as *const u32) };
+        // This driver intentionally uses one outstanding request whose head
+        // descriptor is always zero. Accepting any other ID would allow a
+        // stale or corrupt completion to release the request buffers early.
+        if completed_descriptor != 0 {
+            self.failed.store(true, Ordering::Release);
+            return Err(VirtioError::InvalidCompletion);
+        }
         self.last_used.store(last_used.wrapping_add(1), Ordering::Relaxed);
         Ok(length)
     }
