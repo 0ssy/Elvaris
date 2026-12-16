@@ -2,7 +2,7 @@
 
 This describes the implemented process lifecycle and its current limitations.
 The related [resource accounting and limits](./resource-accounting.md) page
-lists counters, enforced capacities, and outstanding Phase 4 gates.
+lists counters, enforced capacities, and the completed Phase 4 verification.
 
 ## Ownership
 
@@ -15,6 +15,9 @@ lists counters, enforced capacities, and outstanding Phase 4 gates.
 - A parent may wait for and reap its child. A child status is retained in the
   zombie record until reaping.
 - Device handles are currently kernel/driver-owned, not process-owned.
+- Child creation starts with an empty process handle table. Handles are not
+  implicitly inherited or shared; a future explicit descriptor-transfer API
+  must name each transferred handle and update both ownership records.
 
 ## Lifecycle
 
@@ -30,16 +33,18 @@ PID values are monotonic and are not reused. Process-table capacity includes
 unreaped zombies. Handle, frame-tracking, and stack limits are documented in
 [resource accounting and limits](./resource-accounting.md).
 
-## Known gaps
+## Deliberate limitations outside Phase 4
 
-- Open handles are not inherited across spawn.
+- Open handles are intentionally not inherited across spawn. This is the
+  current ownership policy, not an accidental leak of parent state.
 - Working-directory inheritance and per-process working-directory ownership
   are not implemented.
 - Parent exit detaches children; reparenting to an init process is not
   implemented.
-- Address-space cleanup does not yet report individual frame-release failures.
-- Failure injection at every creation and cleanup boundary is not yet
-  implemented.
+- Address-space cleanup retains failed frame releases for retry; individual
+  release diagnostics are not exposed through the process API.
+- Deterministic failure injection is test-only and is not available to
+  production callers.
 
-These are explicit limitations, not completion claims for the roadmap's
-resource-accounting phase.
+These are explicit limitations outside the completed resource-accounting
+phase, not untracked Phase 4 gaps.

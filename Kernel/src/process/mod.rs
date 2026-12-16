@@ -587,10 +587,13 @@ pub fn reap(pid: ProcessId) -> bool {
     ) {
         return false;
     }
-    if table.processes[process_index].address_space.owned_frames_count > 0
-        && table.processes[process_index].address_space.cleanup(0) > 0
-    {
-        return false;
+    if table.processes[process_index].address_space.owned_frames_count > 0 {
+        let failures = table.processes[process_index].address_space.cleanup(0);
+        table.processes[process_index].frames_owned =
+            table.processes[process_index].address_space.owned_frames_count as u64;
+        if failures > 0 {
+            return false;
+        }
     }
     let (handles, handle_count) = collect_open_handles(&table.processes[process_index].resources);
     drop(table);
@@ -963,6 +966,15 @@ pub fn resource_totals() -> (usize, usize) {
             handles + process.resources.count,
             frames + process.address_space.owned_frames_count,
         )
+    })
+}
+
+pub fn resource_accounting_is_consistent() -> bool {
+    let table = TABLE.lock();
+    table.processes.iter().all(|process| {
+        process.resources.is_consistent()
+            && process.frames_owned == process.address_space.owned_frames_count as u64
+            && process.address_space.owned_count == process.address_space.owned_frames_count
     })
 }
 
@@ -1824,6 +1836,7 @@ mod tests {
         );
         assert_eq!(resource_usage(pid).unwrap().0, 1);
         assert!(process_resource_table_is_consistent(pid));
+        assert!(resource_accounting_is_consistent());
         assert_eq!(remove_open_handle(pid, 91), Ok(()));
         finish(pid, ExitStatus::Exited(0));
         assert!(reap_once(pid));

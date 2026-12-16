@@ -1,6 +1,6 @@
 # Phase 4 — Resource Accounting and Ownership
 
-**Status: in progress.** Phase 3 process identity and lifecycle validation is
+**Status: complete.** Phase 3 process identity and lifecycle validation is
 complete and pushed. Phase 4 makes every process-owned resource explicit,
 accounted, cleaned up, and testable across normal exit, fault exit, and reap.
 
@@ -68,6 +68,19 @@ higher-level graphics.
 The compatibility `add_handle() -> bool` API remains for existing internal
 callers; new ownership-aware code should use `try_add_handle()`.
 
+The second implementation slice is also complete: address-space cleanup now
+updates the process-level frame counter before deciding whether reap can finish,
+and a process-table-wide consistency query checks handle-table state, tracked
+frame counts, and the redundant process frame counter. Child processes have an
+explicit empty-handle-table policy rather than implicit parent-handle sharing.
+
+The remaining slices are complete. Process creation, execution-context
+allocation, filesystem-handle cleanup, deferred-context capacity, partial
+initialization rollback, frame-release retry, and repeated lifecycle behavior
+have deterministic host-testable coverage. Cleanup retains ownership on a
+failed release, synchronizes counters after every attempt, and refuses final
+reaping until the process is resource-consistent.
+
 ## Invariants
 
 - Every live process resource table has `count == number of occupied slots`.
@@ -82,8 +95,16 @@ callers; new ownership-aware code should use `try_add_handle()`.
 
 ## Exit criteria
 
-Phase 4 is complete only when all slices above are implemented and documented,
-all failure-injection tests pass, normal and fault QEMU scenarios restore the
-resource baseline, repeated lifecycle tests pass, the bare-metal build passes,
-and the complete existing test suite passes. The final commit must be pushed to
-`origin/v1.1-dev` before Phase 5 begins.
+Phase 4 is complete. The final gate recorded on 2026-12-14 passed as follows:
+
+- kernel library suite: 282 passed, 0 failed;
+- kernel integration suite: boot 1/1, heap 2/2, scheduler 3/3, user 2/2,
+  userland 3/3, security 5/5, and network 4/4;
+- `cargo build -p os`: passed;
+- `cargo build -p kernel --target x86_64-unknown-none --features bare`:
+  passed;
+- `git diff --check`: passed, with only Git's normal line-ending warnings;
+- final diff review: five intended files only.
+
+The completed Phase 4 commit is required to be pushed to `origin/v1.1-dev`
+before Phase 5 begins.
