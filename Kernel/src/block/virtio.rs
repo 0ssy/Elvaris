@@ -33,6 +33,7 @@ const REQUEST_WRITE: u32 = 1;
 const REQUEST_FLUSH: u32 = 4;
 
 /// The feature bit that says that the device can flush its medium.
+const FEATURE_RO: u64 = 1 << 5;
 const FEATURE_FLUSH: u64 = 1 << 9;
 
 /// The offset of the header of a request inside the buffer of the request.
@@ -55,6 +56,10 @@ pub struct VirtioBlockDevice {
     blocks: usize,
     /// The physical address of the buffer of the requests.
     request: u64,
+    /// Whether the device advertised the read-only feature.
+    read_only: bool,
+    /// Whether the device advertised the flush feature.
+    flush_supported: bool,
 }
 
 impl VirtioBlockDevice {
@@ -70,17 +75,24 @@ impl VirtioBlockDevice {
         mapper: &mut Mapper,
         slot: usize,
     ) -> Result<Self, VirtioError> {
-        let transport = Transport::new(device, mapper, FEATURE_FLUSH, slot)?;
+        let transport = Transport::new(device, mapper, FEATURE_RO | FEATURE_FLUSH, slot)?;
+        if transport.queue_count() == 0 {
+            return Err(VirtioError::NoQueue);
+        }
 
         // The capacity of the disk is the number of blocks it holds.
         let capacity = transport
             .device_config_u64(0)
             .ok_or(VirtioError::NoCapabilities)?;
+        let blocks = usize::try_from(capacity).map_err(|_| VirtioError::NoCapabilities)?;
+        if blocks == 0 {
+            return Err(VirtioError::NoCapabilities);
+        }
 
         // The requests travel through the first virtqueue of the device.
         let size = transport.queue_size(0);
-        if size == 0 {
-            return Err(VirtioError::NoQueue);
+        if size < 3 {
+            return Err(VirtioError::QueueTooSmall);
         }
 
         // The memory of the virtqueue has to be physically contiguous: the
@@ -105,8 +117,10 @@ impl VirtioBlockDevice {
 
         Ok(VirtioBlockDevice {
             queue: Queue::new(0, descriptor, available, used, notify, size),
-            blocks: capacity as usize,
+            blocks,
             request,
+            read_only: transport.has_feature(FEATURE_RO),
+            flush_supported: transport.has_feature(FEATURE_FLUSH),
         })
     }
 
@@ -162,7 +176,7 @@ impl VirtioBlockDevice {
             }
         }
 
-        self.queue
+        let used_length = self.queue
             .submit(
                 self.request + HEADER_OFFSET,
                 self.request + DATA_OFFSET,
@@ -171,6 +185,10 @@ impl VirtioBlockDevice {
                 self.request + STATUS_OFFSET,
             )
             .map_err(|_| BlockError::IoError)?;
+        let expected_length = if read { data.len() as u32 + 1 } else { 1 };
+        if used_length != expected_length {
+            return Err(BlockError::IoError);
+        }
 
         // SAFETY: the status of the request is written by the host.
         if self.status() != STATUS_OK {
@@ -195,9 +213,14 @@ impl VirtioBlockDevice {
 
     /// Ask the host to write everything it has into the medium.
     fn flush_device(&mut self) -> Result<(), BlockError> {
+        if !self.flush_supported {
+            // The negotiated device contract does not promise a flush
+            // operation. Do not submit an unsupported request type.
+            return Ok(());
+        }
         self.write_header(REQUEST_FLUSH, 0);
 
-        self.queue
+        let used_length = self.queue
             .submit(
                 self.request + HEADER_OFFSET,
                 self.request + DATA_OFFSET,
@@ -206,6 +229,9 @@ impl VirtioBlockDevice {
                 self.request + STATUS_OFFSET,
             )
             .map_err(|_| BlockError::IoError)?;
+        if used_length != 1 {
+            return Err(BlockError::IoError);
+        }
 
         if self.status() != STATUS_OK {
             return Err(BlockError::IoError);
@@ -239,6 +265,9 @@ impl BlockDevice for VirtioBlockDevice {
     }
 
     fn write_block(&mut self, index: usize, buffer: &[u8]) -> Result<(), BlockError> {
+        if self.read_only {
+            return Err(BlockError::ReadOnly);
+        }
         if index >= self.blocks {
             return Err(BlockError::OutOfRange);
         }
