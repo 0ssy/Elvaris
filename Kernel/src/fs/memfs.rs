@@ -927,5 +927,6 @@ fn map_block_error(error: BlockError) -> FsError {
         BlockError::IoError => FsError::IoError,
         BlockError::NotReady => FsError::IoError,
         BlockError::DeviceBusy => FsError::IoError,
+        BlockError::ReadOnly => FsError::IoError,
     }
 }
