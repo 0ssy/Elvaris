@@ -337,6 +337,13 @@ impl Transport {
         unsafe { core::ptr::read_volatile(self.common.add(offset)) }
     }
 
+    /// Write one byte of the common configuration.
+    fn write8(&self, offset: usize, value: u8) {
+        // SAFETY: the common configuration is mapped into the memory of
+        // the kernel, and the offset is inside the structure.
+        unsafe { core::ptr::write_volatile(self.common.add(offset), value) }
+    }
+
     /// Read two bytes of the common configuration.
     fn read16(&self, offset: usize) -> u16 {
         // SAFETY: the common configuration is mapped into the memory of
@@ -379,7 +386,7 @@ impl Transport {
 
     /// Change the status of the device.
     fn set_status(&self, status: u8) {
-        self.write32(OFFSET_STATUS, status as u32);
+        self.write8(OFFSET_STATUS, status);
     }
 
     /// The feature bits the device offers.
