@@ -68,6 +68,8 @@ pub enum BlockError {
     NotReady,
     /// The device is busy with another transfer.
     DeviceBusy,
+    /// The device was opened read-only and cannot accept writes.
+    ReadOnly,
 }
 
 impl BlockError {
@@ -80,6 +82,7 @@ impl BlockError {
             BlockError::IoError => "the transfer failed",
             BlockError::NotReady => "the device is not ready",
             BlockError::DeviceBusy => "the device is busy",
+            BlockError::ReadOnly => "the device is read-only",
         }
     }
 }
