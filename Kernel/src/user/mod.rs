@@ -21,6 +21,7 @@
 //! - `/bin/hello` is a program of the filesystem, and the shell starts it
 //!   like any other program.
 
+pub mod abi;
 pub mod address;
 pub mod argv;
 pub mod exec;

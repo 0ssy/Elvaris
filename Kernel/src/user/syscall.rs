@@ -63,6 +63,7 @@ use crate::user::exec;
 use crate::user::loader::LoadError;
 use crate::user::pointer;
 use crate::user::session;
+use super::abi;
 
 /// The number of the `write` system call.
 pub const SYS_WRITE: u64 = 1;
@@ -121,6 +122,9 @@ pub const SYS_GET_PPID: u64 = 16;
 /// The number of the `spawn` system call.
 pub const SYS_SPAWN: u64 = 19;
 
+/// The number of the native ABI version query.
+pub const SYS_ABI_VERSION: u64 = abi::SYS_ABI_VERSION;
+
 /// The file descriptor of the console input.
 pub const STDIN: u64 = 0;
 
@@ -176,7 +180,7 @@ pub mod error {
 /// The value is the two's complement of the number of the error, so the
 /// program can tell a failure from a result by the sign of the number.
 pub const fn failure(code: u64) -> u64 {
-    u64::MAX - code + 1
+    abi::failure(code)
 }
 
 /// Handle a system call.
@@ -208,6 +212,7 @@ pub fn handle(frame: &mut InterruptFrame) {
         SYS_GET_PPID => get_ppid(frame),
         SYS_GETUID => getuid(frame),
         SYS_GETGID => getgid(frame),
+        SYS_ABI_VERSION => abi_version(frame),
         _ => unknown_syscall(number),
     }
 }
@@ -924,6 +929,39 @@ fn getgid(frame: &mut InterruptFrame) {
         .map_or(crate::security::ROOT_GID, |current| current.security.gid);
 }
 
+/// `abi_version(buffer, length)`: write the fixed native ABI version record.
+///
+/// The record contains four little-endian `u64` values: native API major,
+/// minor, patch, and trap ABI version. The caller may provide a larger buffer,
+/// but the first `VERSION_RECORD_SIZE` bytes are the only bytes written.
+fn abi_version(frame: &mut InterruptFrame) {
+    let buffer = frame.rdi;
+    let length = frame.rsi;
+    if length < abi::VERSION_RECORD_SIZE as u64 {
+        frame.rax = failure(error::INVALID_ARGUMENT);
+        return;
+    }
+    if let Err(pointer_error) =
+        pointer::validate_access(buffer, abi::VERSION_RECORD_SIZE as u64, true)
+    {
+        report_pointer("abi_version", pointer_error);
+        frame.rax = failure(error::INVALID_ARGUMENT);
+        return;
+    }
+    // SAFETY: the fixed record range was validated as user-writable above.
+    let bytes = unsafe {
+        core::slice::from_raw_parts_mut(buffer as *mut u8, abi::VERSION_RECORD_SIZE)
+    };
+    if abi::encode_version(bytes).is_err() {
+        frame.rax = failure(error::INVALID_ARGUMENT);
+        return;
+    }
+    unsafe {
+        serial::write_str("Elvaris kernel: user: abi_version ok\r\n");
+    }
+    frame.rax = abi::VERSION_RECORD_SIZE as u64;
+}
+
 
 /// `format_number(value, buffer, length)`: render a number.
 ///
@@ -1201,13 +1239,6 @@ pub fn refused_call(call: &str) -> ! {
     invalid_argument(call, "the call was refused")
 }
 
-/// Native API version constants (Milestone 21.1, staged for ABI/version queries).
-#[allow(dead_code)] // Exposed for future native SDK/syscall version negotiation.
-pub const NATIVE_API_MAJOR: u32 = 1;
-#[allow(dead_code)] // Exposed for future native SDK/syscall version negotiation.
-pub const NATIVE_API_MINOR: u32 = 0;
-#[allow(dead_code)] // Exposed for future native SDK/syscall version negotiation.
-pub const NATIVE_API_PATCH: u32 = 0;
-#[allow(dead_code)] // Exposed for future native SDK/syscall version negotiation.
-pub const ABI_VERSION: u32 = 1;
+/// Native API version constants retained as compatibility exports.
+pub use super::abi::{ABI_VERSION, NATIVE_API_MAJOR, NATIVE_API_MINOR, NATIVE_API_PATCH};
 

@@ -9,13 +9,14 @@ use super::address::{
     REGIONS, USER_ADDRESS_SPACE_END, USER_ADDRESS_SPACE_START, USER_CODE_BASE, USER_CODE_FLAGS,
     USER_DATA_BASE, USER_STACK_BASE, USER_STACK_PAGES, USER_STACK_TOP, UserRegion, is_user_address,
 };
+use super::abi;
 use super::argv::{Arguments, MAX_ARGUMENT_LENGTH, MAX_ARGUMENTS, tokenize};
 use super::image::{self, IMAGE_HEADER_SIZE, IMAGE_MAGIC, ImageError, ImageHeader};
 use super::loader;
 use super::pointer::{PointerError, check_page_flags, page_count, validate_range};
 use super::program;
 use super::session::{self, USER_RFLAGS, USER_RPL};
-use super::syscall::{MAX_WRITE_LENGTH, SYS_EXIT, SYS_SPAWN, SYS_WAIT, SYS_WRITE};
+use super::syscall::{MAX_WRITE_LENGTH, SYS_ABI_VERSION, SYS_EXIT, SYS_SPAWN, SYS_WAIT, SYS_WRITE};
 use crate::cpu::gdt::{USER_CODE_SELECTOR, USER_DATA_SELECTOR};
 use crate::fs::{FileSystem, MemFs, OpenFlags, Permissions};
 use crate::vmm::page_table::entry_flags;
@@ -51,6 +52,14 @@ fn the_stack_grows_downwards_from_its_top() {
     // The top of the stack is the first address above the stack region.
     assert!(is_user_address(USER_STACK_TOP - 1));
     assert!(!is_user_address(USER_STACK_TOP));
+}
+
+#[test]
+fn the_abi_probe_buffer_is_below_the_stack_interrupt_frame_area() {
+    let buffer = USER_STACK_TOP - 256;
+    assert!(is_user_address(buffer));
+    assert!(is_user_address(buffer + abi::VERSION_RECORD_SIZE as u64 - 1));
+    assert!(buffer + abi::VERSION_RECORD_SIZE as u64 <= USER_STACK_TOP - 40);
 }
 
 #[test]
@@ -190,7 +199,8 @@ fn the_user_program_starts_with_the_interrupts_enabled() {
 #[test]
 fn the_user_program_is_a_complete_image() {
     let image = program::image();
-    // The image holds the two system calls and the instruction that ends the
+    // The image holds the ABI-version, write, and exit system calls plus the
+    // instruction that ends the
     // program if the kernel ever returns from `exit`.
     assert!(image.len() > 16);
     // The system call instruction is `int 0x80`, which the assembler encodes
@@ -239,7 +249,7 @@ fn the_fault_probe_reads_from_an_address_that_is_not_mapped() {
 
 #[test]
 fn the_unknown_syscall_probe_uses_a_number_the_kernel_does_not_know() {
-    // The kernel knows the numbers one and two only.
+    // The kernel knows the assigned range 1..=20; this probe is outside it.
     let number = program::unknown_syscall_number();
     assert_ne!(number, SYS_WRITE);
     assert_ne!(number, SYS_EXIT);
@@ -258,8 +268,30 @@ fn the_system_call_numbers_are_stable() {
     assert_eq!(SYS_EXIT, 2);
     assert_eq!(SYS_WAIT, 14);
     assert_eq!(SYS_SPAWN, 19);
+    assert_eq!(SYS_ABI_VERSION, 20);
+    assert!(abi::is_assigned_syscall(SYS_ABI_VERSION));
     // A single write cannot produce more than the limit.
     assert!(MAX_WRITE_LENGTH > 0);
+}
+
+#[test]
+fn the_native_abi_version_is_stable_and_serializable() {
+    assert_eq!(abi::NATIVE_API_MAJOR, 1);
+    assert_eq!(abi::NATIVE_API_MINOR, 0);
+    assert_eq!(abi::NATIVE_API_PATCH, 0);
+    assert_eq!(abi::ABI_VERSION, 1);
+
+    let mut record = [0u8; abi::VERSION_RECORD_SIZE];
+    abi::encode_version(&mut record).expect("the fixed ABI record fits");
+    assert_eq!(u64::from_le_bytes(record[0..8].try_into().unwrap()), 1);
+    assert_eq!(u64::from_le_bytes(record[24..32].try_into().unwrap()), 1);
+}
+
+#[test]
+fn native_failure_values_are_unambiguous() {
+    assert_eq!(abi::error_code(0), None);
+    assert_eq!(abi::error_code(7), None);
+    assert_eq!(abi::error_code(abi::failure(abi::error::INVALID_ARGUMENT)), Some(3));
 }
 
 #[test]

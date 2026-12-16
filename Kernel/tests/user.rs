@@ -20,11 +20,12 @@ const USER_MARKERS: &[&str] = &[
     "Elvaris kernel: user: starting the user program",
     "Elvaris kernel: user: entry=0x8000000000 stack_top=0x8000006000",
     // The output of the user program itself.
+    "Elvaris kernel: user: abi_version ok",
     "Hello from user space!",
     // The clean end of the user program.
     "Elvaris kernel: user: exit: code=0",
     "Elvaris kernel: user: outcome=exited code=0",
-    "Elvaris kernel: user: syscalls=2",
+    "Elvaris kernel: user: syscalls=3",
     // The self test: a user program that faults and one that raises an
     // unknown system call are both taken down, and the kernel survives.
     "Elvaris kernel: user: fault in user program",
@@ -78,6 +79,10 @@ fn the_user_output_comes_before_the_end_of_the_user_section() {
         .stdout
         .find("Hello from user space!")
         .expect("the user program did not reach the console");
+    let abi = output
+        .stdout
+        .find("Elvaris kernel: user: abi_version ok")
+        .expect("the user program did not query the ABI version");
     let exit = output
         .stdout
         .find("Elvaris kernel: user: exit: code=0")
@@ -88,8 +93,12 @@ fn the_user_output_comes_before_the_end_of_the_user_section() {
         .expect("the kernel did not close the user section");
 
     assert!(
-        start < message,
-        "the output has to follow the start of the program"
+        start < abi,
+        "ABI discovery has to follow the start of the program"
+    );
+    assert!(
+        abi < message,
+        "the output has to follow ABI discovery"
     );
     assert!(
         message < exit,
