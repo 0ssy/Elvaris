@@ -150,4 +150,29 @@ mod tests {
         assert_eq!(count, 0);
         assert_eq!(frames, [0; MAX_OWNED_FRAMES]);
     }
+
+    #[test]
+    fn cleanup_retains_multiple_failures_without_losing_successes() {
+        let mut frames = [0; MAX_OWNED_FRAMES];
+        frames[..5].copy_from_slice(&[0x1000, 0x2000, 0x3000, 0x4000, 0x5000]);
+        let mut count = 5;
+
+        let failures = release_tracked_frames(&mut frames, &mut count, |frame| {
+            frame != 0x2000 && frame != 0x4000
+        });
+        assert_eq!(failures, 2);
+        assert_eq!(count, 2);
+        assert_eq!(&frames[..count], &[0x2000, 0x4000]);
+        assert_eq!(&frames[count..], &[0; MAX_OWNED_FRAMES - 2]);
+
+        let failures = release_tracked_frames(&mut frames, &mut count, |frame| frame == 0x4000);
+        assert_eq!(failures, 1);
+        assert_eq!(count, 1);
+        assert_eq!(frames[0], 0x2000);
+
+        let failures = release_tracked_frames(&mut frames, &mut count, |_| true);
+        assert_eq!(failures, 0);
+        assert_eq!(count, 0);
+        assert_eq!(frames, [0; MAX_OWNED_FRAMES]);
+    }
 }

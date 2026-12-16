@@ -100,8 +100,8 @@ fn qemu_faulted_child_wakes_parent_without_resuming_faulting_context() {
 
     let markers = [
         "Elvaris kernel: process: spawned: /bin/scheduler-fault-child pid=",
-        "Elvaris kernel: process: parent blocked in SYS_WAIT",
         "scheduler: fault child running",
+        "Elvaris kernel: process: parent blocked in SYS_WAIT",
         "Elvaris kernel: process: child faulted: /bin/scheduler-fault-child vector=6",
         "Elvaris kernel: process: parent resumed after child",
         "scheduler: fault wait returned status=255",
@@ -114,17 +114,42 @@ fn qemu_faulted_child_wakes_parent_without_resuming_faulting_context() {
         "faulting process resumed after its invalid instruction:\n{}",
         output.stdout
     );
-    let mut previous = 0;
-    for marker in markers {
-        let position = output
+    let position = |marker: &str| {
+        output
             .stdout
             .find(marker)
-            .unwrap_or_else(|| panic!("missing ordered scheduler marker {marker:?}"));
-        assert!(
-            position >= previous,
-            "scheduler marker {marker:?} appeared out of order:\n{}",
-            output.stdout
-        );
-        previous = position;
-    }
+            .unwrap_or_else(|| panic!("missing ordered scheduler marker {marker:?}"))
+    };
+    let spawned = position(markers[0]);
+    let child_running = position(markers[1]);
+    let parent_blocked = position(markers[2]);
+    let child_faulted = position(markers[3]);
+    let parent_resumed = position(markers[4]);
+    let wait_returned = position(markers[5]);
+    let reaped = position(markers[6]);
+    let baseline_restored = position(markers[7]);
+
+    assert!(
+        spawned < child_running,
+        "fault child ran before it was spawned:\n{}",
+        output.stdout
+    );
+    assert!(
+        spawned < parent_blocked,
+        "parent blocked before the child was spawned:\n{}",
+        output.stdout
+    );
+    assert!(
+        child_running < child_faulted && parent_blocked < child_faulted,
+        "fault completion did not follow both child execution and parent wait:\n{}",
+        output.stdout
+    );
+    assert!(
+        child_faulted < parent_resumed
+            && parent_resumed < wait_returned
+            && wait_returned < reaped
+            && reaped < baseline_restored,
+        "fault-child completion markers appeared out of order:\n{}",
+        output.stdout
+    );
 }

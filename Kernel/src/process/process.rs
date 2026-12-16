@@ -120,21 +120,29 @@ impl ResourceTable {
         }
     }
 
-    pub fn add_handle(&mut self, handle: u32) -> bool {
-        if self.used.iter().zip(self.handles.iter()).any(|(used, current)| {
-            *used && *current == handle
-        }) {
-            return false;
+    pub fn try_add_handle(&mut self, handle: u32) -> Result<(), ResourceTableInsertError> {
+        if self
+            .used
+            .iter()
+            .zip(self.handles.iter())
+            .any(|(used, current)| *used && *current == handle)
+        {
+            return Err(ResourceTableInsertError::Duplicate);
         }
         for i in 0..MAX_RESOURCES {
             if !self.used[i] {
                 self.handles[i] = handle;
                 self.used[i] = true;
                 self.count += 1;
-                return true;
+                debug_assert!(self.is_consistent());
+                return Ok(());
             }
         }
-        false
+        Err(ResourceTableInsertError::Capacity)
+    }
+
+    pub fn add_handle(&mut self, handle: u32) -> bool {
+        self.try_add_handle(handle).is_ok()
     }
 
     pub fn remove_handle(&mut self, handle: u32) -> bool {
@@ -149,6 +157,7 @@ impl ResourceTable {
         self.used[index] = false;
         self.handles[index] = 0;
         self.count -= 1;
+        debug_assert!(self.is_consistent());
         true
     }
 
@@ -162,7 +171,35 @@ impl ResourceTable {
     pub fn clear(&mut self) {
         self.count = 0;
         self.used = [false; MAX_RESOURCES];
+        self.handles = [0; MAX_RESOURCES];
     }
+
+    pub fn is_consistent(&self) -> bool {
+        let used_count = self.used.iter().filter(|used| **used).count();
+        if used_count != self.count || self.count > MAX_RESOURCES {
+            return false;
+        }
+        for left in 0..MAX_RESOURCES {
+            if !self.used[left] {
+                if self.handles[left] != 0 {
+                    return false;
+                }
+                continue;
+            }
+            for right in (left + 1)..MAX_RESOURCES {
+                if self.used[right] && self.handles[left] == self.handles[right] {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResourceTableInsertError {
+    Duplicate,
+    Capacity,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -312,7 +349,10 @@ impl Process {
 
 #[cfg(test)]
 mod tests {
-    use super::{AddressSpace, ExecutionContext, ResourceTable, MAX_OWNED_FRAMES, MAX_RESOURCES};
+    use super::{
+        AddressSpace, ExecutionContext, ResourceTable, ResourceTableInsertError,
+        MAX_OWNED_FRAMES, MAX_RESOURCES,
+    };
     use crate::cpu::vectors::InterruptFrame;
 
     #[test]
@@ -381,13 +421,21 @@ mod tests {
             assert!(resources.add_handle(handle));
         }
         assert_eq!(resources.count, MAX_RESOURCES);
+        assert!(resources.is_consistent());
+        assert_eq!(
+            resources.try_add_handle(MAX_RESOURCES as u32),
+            Err(ResourceTableInsertError::Capacity)
+        );
+        assert_eq!(resources.try_add_handle(0), Err(ResourceTableInsertError::Duplicate));
         assert!(!resources.add_handle(MAX_RESOURCES as u32));
         assert!(!resources.add_handle(0));
         assert!(resources.remove_handle(0));
+        assert!(resources.is_consistent());
         assert!(!resources.remove_handle(0));
         assert!(resources.add_handle(MAX_RESOURCES as u32));
         assert_eq!(resources.count, MAX_RESOURCES);
         resources.clear();
         assert_eq!(resources.count, 0);
+        assert!(resources.is_consistent());
     }
 }

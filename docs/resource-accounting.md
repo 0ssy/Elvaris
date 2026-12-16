@@ -1,7 +1,8 @@
 # Resource accounting and limits
 
-This document records the current x86-64 kernel behavior. It does not mark
-Phase 4 complete: cleanup-failure injection and several ownership gaps remain.
+This document records the current x86-64 kernel behavior. Phase 4 resource
+accounting and ownership is complete; the ordered implementation contract and
+final gate are in [phase4-resource-accounting.md](./phase4-resource-accounting.md).
 
 ## Snapshot
 
@@ -57,17 +58,32 @@ Network queues have separate fixed entry limits in addition to the packet
 allocation budget. Device handles are not exposed as process-owned resources,
 and working-directory ownership is not implemented.
 
-## Verification and remaining Phase 4 gates
+## Verification
+
+The first Phase 4 slice hardens `ResourceTable`: duplicate handle registration
+now has a distinct error from table capacity, occupied slots must be unique,
+the stored count must match occupancy, unused slots are cleared, and host tests
+exercise insertion, duplicate rejection, exact-once removal, and clearing.
+
+Address-space cleanup now synchronizes the process-level `frames_owned` counter
+after every cleanup attempt, including a failed attempt that leaves frames for
+retry. Failure-injection tests cover one and multiple failed frame releases and
+verify that successful releases are not lost and that a later retry clears the
+remaining ownership.
 
 The current process unit tests cover handle-table capacity and duplicate
 protection, process resource snapshots, child-status cleanup, failed-frame
-release retry tracking, and scheduler resource baselines. QEMU scheduler tests
-compare process, scheduler, frame, stack, handle, device, packet-buffer, and
-heap snapshot fields, plus global filesystem-handle counts, across normal and
-faulting children. Packet-buffer tests check allocation count and byte counters
-return to baseline and enforce buffer capacity.
+release retry tracking, scheduler resource baselines, process-creation failure,
+execution-context allocation failure, filesystem-handle cleanup failure,
+deferred-context capacity, and partial initialization rollback. QEMU scheduler
+tests compare process, scheduler, frame, stack, handle, device,
+packet-buffer, and heap snapshot fields, plus global filesystem-handle counts,
+across normal and faulting children. Packet-buffer tests check allocation
+count and byte counters return to baseline and enforce buffer capacity.
 
-Phase 4 remains incomplete until failure injection covers each creation and
-cleanup boundary and partial initialization/termination rollback is verified.
-Address-space cleanup retains failed frame releases for retry, while process
-reaping is refused until both frame and file-handle cleanup succeeds.
+The final Phase 4 validation passed on 2026-12-14: 282 kernel library tests;
+boot 1/1, heap 2/2, scheduler 3/3, user 2/2, userland 3/3, security 5/5,
+and network 4/4 integration tests; the OS build; and the x86-64 bare-metal
+kernel build. Address-space cleanup retains failed frame releases for retry,
+while process reaping is refused until both frame and file-handle cleanup
+succeeds.

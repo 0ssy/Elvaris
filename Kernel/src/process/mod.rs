@@ -14,7 +14,9 @@ use core::ops::{Deref, DerefMut};
 use spin::{Mutex, MutexGuard};
 
 use crate::fs::FileSystem;
-use crate::process::process::{ExecutionContext, Process, ProcessId, MAX_RESOURCES};
+use crate::process::process::{
+    ExecutionContext, Process, ProcessId, ResourceTableInsertError, MAX_RESOURCES,
+};
 use crate::serial;
 
 pub use crate::process::process::{
@@ -280,6 +282,7 @@ pub fn install_address_space(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcessResourceError {
     ProcessNotFound,
+    DuplicateHandle,
     HandleLimit,
     HandleNotOwned,
 }
@@ -289,10 +292,12 @@ pub fn add_open_handle(pid: ProcessId, handle: u32) -> Result<(), ProcessResourc
     let process = table
         .get_mut(pid)
         .ok_or(ProcessResourceError::ProcessNotFound)?;
-    if process.resources.add_handle(handle) {
-        Ok(())
-    } else {
-        Err(ProcessResourceError::HandleLimit)
+    match process.resources.try_add_handle(handle) {
+        Ok(()) => Ok(()),
+        Err(ResourceTableInsertError::Duplicate) => {
+            Err(ProcessResourceError::DuplicateHandle)
+        }
+        Err(ResourceTableInsertError::Capacity) => Err(ProcessResourceError::HandleLimit),
     }
 }
 
@@ -313,6 +318,13 @@ pub fn owns_open_handle(pid: ProcessId, handle: u32) -> bool {
         .lock()
         .get(pid)
         .is_some_and(|process| process.resources.contains_handle(handle))
+}
+
+pub fn process_resource_table_is_consistent(pid: ProcessId) -> bool {
+    TABLE
+        .lock()
+        .get(pid)
+        .is_some_and(|process| process.resources.is_consistent())
 }
 
 /// Save a process's complete interrupt return frame.
@@ -531,6 +543,20 @@ pub fn find_mut(pid: ProcessId) -> Option<()> {
     }
 }
 
+fn collect_open_handles(
+    resources: &crate::process::process::ResourceTable,
+) -> ([u32; MAX_RESOURCES], usize) {
+    let mut handles = [0; MAX_RESOURCES];
+    let mut count = 0;
+    for (index, handle) in resources.handles.iter().enumerate() {
+        if resources.used[index] {
+            handles[count] = *handle;
+            count += 1;
+        }
+    }
+    (handles, count)
+}
+
 fn apply_closed_handle_results(
     resources: &mut crate::process::process::ResourceTable,
     handles: &[u32; MAX_RESOURCES],
@@ -552,28 +578,24 @@ fn apply_closed_handle_results(
 pub fn reap(pid: ProcessId) -> bool {
     let _reap_guard = REAP_LOCK.lock();
     let mut table = TABLE.lock();
-    let Some(index) = table.processes.iter().position(|process| process.id == pid) else {
+    let Some(process_index) = table.processes.iter().position(|process| process.id == pid) else {
         return false;
     };
     if !matches!(
-        table.processes[index].state,
+        table.processes[process_index].state,
         ProcessState::Exited | ProcessState::Faulted
     ) {
         return false;
     }
-    if table.processes[index].address_space.owned_frames_count > 0
-        && table.processes[index].address_space.cleanup(0) > 0
-    {
-        return false;
-    }
-    let mut handles = [0; MAX_RESOURCES];
-    let mut handle_count = 0;
-    for (index, handle) in table.processes[index].resources.handles.iter().enumerate() {
-        if table.processes[index].resources.used[index] {
-            handles[handle_count] = *handle;
-            handle_count += 1;
+    if table.processes[process_index].address_space.owned_frames_count > 0 {
+        let failures = table.processes[process_index].address_space.cleanup(0);
+        table.processes[process_index].frames_owned =
+            table.processes[process_index].address_space.owned_frames_count as u64;
+        if failures > 0 {
+            return false;
         }
     }
+    let (handles, handle_count) = collect_open_handles(&table.processes[process_index].resources);
     drop(table);
 
     let mut closed = [false; MAX_RESOURCES];
@@ -595,11 +617,11 @@ pub fn reap(pid: ProcessId) -> bool {
     }
 
     let mut table = TABLE.lock();
-    let Some(index) = table.processes.iter().position(|process| process.id == pid) else {
+    let Some(process_index) = table.processes.iter().position(|process| process.id == pid) else {
         return false;
     };
     let failed_closes = apply_closed_handle_results(
-        &mut table.processes[index].resources,
+        &mut table.processes[process_index].resources,
         &handles,
         &closed,
         handle_count,
@@ -614,7 +636,7 @@ pub fn reap(pid: ProcessId) -> bool {
     }
 
     let mut deferred = DEFERRED_CONTEXTS.lock();
-    let deferred_slot = if table.processes[index].execution_context.is_some() {
+    let deferred_slot = if table.processes[process_index].execution_context.is_some() {
         let Some(slot) = deferred.iter().position(Option::is_none) else {
             unsafe {
                 serial::write_str("Elvaris kernel: resource: deferred context capacity exhausted\r\n");
@@ -625,7 +647,7 @@ pub fn reap(pid: ProcessId) -> bool {
     } else {
         None
     };
-    let mut process = table.processes.remove(index);
+    let mut process = table.processes.remove(process_index);
     if let Some(slot) = deferred_slot {
         deferred[slot] = process.execution_context.take();
     }
@@ -944,6 +966,15 @@ pub fn resource_totals() -> (usize, usize) {
             handles + process.resources.count,
             frames + process.address_space.owned_frames_count,
         )
+    })
+}
+
+pub fn resource_accounting_is_consistent() -> bool {
+    let table = TABLE.lock();
+    table.processes.iter().all(|process| {
+        process.resources.is_consistent()
+            && process.frames_owned == process.address_space.owned_frames_count as u64
+            && process.address_space.owned_count == process.address_space.owned_frames_count
     })
 }
 
@@ -1790,6 +1821,39 @@ mod tests {
         assert_eq!(restored.zombie_processes, 0);
         assert_eq!(restored.child_status_records, 0);
         clear_scheduler();
+    }
+
+    #[test]
+    fn duplicate_handle_registration_preserves_process_accounting() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        clear_scheduler();
+        let pid = register("duplicate-handle", None, 0);
+
+        assert_eq!(add_open_handle(pid, 91), Ok(()));
+        assert_eq!(
+            add_open_handle(pid, 91),
+            Err(ProcessResourceError::DuplicateHandle)
+        );
+        assert_eq!(resource_usage(pid).unwrap().0, 1);
+        assert!(process_resource_table_is_consistent(pid));
+        assert!(resource_accounting_is_consistent());
+        assert_eq!(remove_open_handle(pid, 91), Ok(()));
+        finish(pid, ExitStatus::Exited(0));
+        assert!(reap_once(pid));
+        clear_scheduler();
+    }
+
+    #[test]
+    fn reap_collects_all_owned_handles_without_index_aliasing() {
+        let mut resources = crate::process::process::ResourceTable::empty();
+        assert!(resources.add_handle(10));
+        assert!(resources.add_handle(20));
+        assert!(resources.add_handle(30));
+
+        let (handles, count) = collect_open_handles(&resources);
+
+        assert_eq!(count, 3);
+        assert_eq!(&handles[..count], &[10, 20, 30]);
     }
 
     #[test]

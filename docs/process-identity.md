@@ -77,14 +77,36 @@ nonzero, distinct IDs for a process with a parent. The full Phase 2 scheduler
 QEMU suite and all previous integration tests remain part of the regression
 gate.
 
-Final validation:
+The reaping path collects owned handles before releasing the process-table
+borrow. Its table position is kept distinct from the handle-slot index; this
+prevents a process with multiple open resources from indexing the process table
+with a handle-slot number. The regression test
+`reap_collects_all_owned_handles_without_index_aliasing` verifies that every
+owned handle is collected exactly once.
 
-- `cargo test -p kernel --lib process::tests -- --test-threads=1` — 31 passed.
-- `cargo test -p kernel --tests -- --test-threads=1` — 272 unit tests and
-  20 integration tests passed.
-- `cargo build -p os` — passed.
+The userland resource-baseline check remains strict for process-owned state,
+including process records, scheduler state, physical frames, address-space
+frames, kernel stacks, handles, devices, network resources, and filesystem
+handles. It does not compare global heap capacity or used bytes because the
+process table's backing allocation may retain capacity after the final process
+is reaped; that allocator bookkeeping is not process-owned.
+
+Validation record:
+
 - `cargo test -p kernel --test scheduler -- --test-threads=1` — 3 QEMU tests
-  passed, including PID/PPID queries in the fault-child scenario.
+  passed after the reaping and baseline fixes, including PID/PPID queries,
+  fault-child no-resurrection, exact reaping, and resource-baseline
+  restoration.
+- `cargo build -p os` passed after the serial-driver change.
+- `cargo test -p kernel --lib process::tests -- --test-threads=1` passed.
+- `cargo test -p kernel --test boot -- --test-threads=1` passed with 1 test.
+- `cargo test -p kernel --tests -- --test-threads=1` passed. The complete
+  library and integration-test run reported 280 library tests passed, 1 boot
+  test passed, 2 heap tests passed, 2 user tests passed, and 3 userland tests
+  passed, with no failures.
+- COM1 now waits for transmitter-ready before each byte and transmitter-idle
+  before the QEMU success-exit signal. The complete final marker is therefore
+  observed reliably instead of being truncated during QEMU shutdown.
 
 ## Known limitations and deferred work
 
