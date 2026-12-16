@@ -39,3 +39,12 @@ The driver offers descriptor head zero and permits only one request to be outsta
 ## Deliberate limits
 
 The driver is polling-based, synchronous, single-queue, and single-request. Interrupts, multiple outstanding requests, queue reset/recovery, arbitrary transfer sizes, and non-512-byte logical sectors are outside this phase.
+
+## Bring-up order (added in v1.1 Phase 6)
+
+The driver resets the device (status 0, wait for the device to read 0)
+before negotiating features, writes the queue size it uses, writes each
+64-bit queue address as two 32-bit registers, and zeroes the descriptor
+table, the available ring, the used ring and the request frame before it
+enables the queue. The device starts reading the rings as soon as
+DRIVER_OK is set, so stale memory would be read as a request.

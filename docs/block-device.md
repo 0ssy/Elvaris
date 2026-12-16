@@ -26,3 +26,10 @@ The interface distinguishes out-of-range sectors, incorrect buffer sizes, I/O fa
 - There is no interrupt-driven completion, scatter/gather API, or multi-queue scheduling.
 - The current filesystem uses the first 128 blocks at most; a larger disk can be attached, but the current filesystem image remains bounded by its own limit.
 - Partition parsing is not part of the block-device interface. Storage discovery only distinguishes the UEFI boot disk from a separate data disk by checking the GPT header signature on LBA 1.
+
+## Read-only and missing devices (added in v1.1 Phase 6)
+
+A device that negotiated the virtio read-only feature refuses writes with
+`BlockError::ReadOnly` before any request is sent. A device that cannot be
+opened is skipped. The kernel boots in both cases, with its files in
+memory when the disk cannot hold them.

@@ -168,6 +168,8 @@ pub enum VirtioError {
     QueueFailed,
     /// The device did not acknowledge a reset within the bound.
     ResetTimeout,
+    /// Another request is on its way: the queue holds one request at a time.
+    Busy,
 }
 
 /// The modern interface of a virtio device.
@@ -523,6 +525,8 @@ pub struct Queue {
     last_used: AtomicU16,
     /// A timed-out or malformed request makes reuse unsafe until the device is reset.
     failed: AtomicBool,
+    /// Whether a request is on its way to the device right now.
+    in_flight: AtomicBool,
 }
 
 impl Queue {
@@ -548,6 +552,7 @@ impl Queue {
             next_available: AtomicU16::new(0),
             last_used: AtomicU16::new(0),
             failed: AtomicBool::new(false),
+            in_flight: AtomicBool::new(false),
         }
     }
 
@@ -629,6 +634,18 @@ impl Queue {
         if self.size < if data.is_some() { 3 } else { 2 } {
             return Err(VirtioError::QueueTooSmall);
         }
+        // The descriptors of the request are always the first ones of the
+        // table, so only one request can be on its way at a time. A second
+        // caller is refused instead of overwriting the descriptors the
+        // device may be reading.
+        if self
+            .in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(VirtioError::Busy);
+        }
+        let _in_flight = InFlight::new(&self.in_flight);
         let index = self.next_available.load(Ordering::Relaxed) % self.size;
         // The driver waits for the device before it offers the next
         // request, so only one request is on its way at a time. The three
@@ -710,6 +727,22 @@ impl Queue {
         }
         self.last_used.store(last_used.wrapping_add(1), Ordering::Relaxed);
         Ok(length)
+    }
+}
+
+/// Clears the in-flight flag of a queue when the request ends, whatever the
+/// way it ends.
+struct InFlight<'a>(&'a AtomicBool);
+
+impl<'a> InFlight<'a> {
+    fn new(flag: &'a AtomicBool) -> Self {
+        InFlight(flag)
+    }
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -812,4 +845,242 @@ fn bar_size(device: &Device, index: u8) -> u64 {
         return 0;
     }
     size
+}
+
+#[cfg(test)]
+mod tests {
+    //! Tests of the virtqueue against a device that is simulated in memory.
+    //!
+    //! The tests run on the host, where the memory of the queue is plain
+    //! memory: the simulated device reads the descriptors the driver wrote
+    //! and writes the used ring the way a real device does.
+
+    use super::*;
+    use std::sync::Arc;
+
+    #[repr(align(4096))]
+    struct Page([u8; 8192]);
+
+    struct Fixture {
+        memory: Box<Page>,
+        request: Box<Page>,
+        notify: Box<u16>,
+        queue: Arc<Queue>,
+        size: u16,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let memory = Box::new(Page([0; 8192]));
+            let request = Box::new(Page([0; 8192]));
+            let notify = Box::new(0u16);
+            let size = 16;
+            let base = memory.0.as_ptr() as u64;
+            let (descriptor, available, used) = queue_layout(base, size);
+            let queue = Arc::new(Queue::new(
+                0,
+                descriptor,
+                available,
+                used,
+                &*notify as *const u16 as u64,
+                size,
+            ));
+            Fixture { memory, request, notify, queue, size }
+        }
+
+        fn base(&self) -> u64 {
+            self.memory.0.as_ptr() as u64
+        }
+
+        fn available(&self) -> u64 {
+            queue_layout(self.base(), self.size).1
+        }
+
+        fn used(&self) -> u64 {
+            queue_layout(self.base(), self.size).2
+        }
+
+        fn header(&self) -> u64 {
+            self.request.0.as_ptr() as u64
+        }
+
+        fn data(&self) -> u64 {
+            self.header() + 256
+        }
+
+        fn status(&self) -> u64 {
+            self.header() + 512
+        }
+
+        fn descriptors(&self) -> u64 {
+            queue_layout(self.base(), self.size).0
+        }
+    }
+
+    unsafe fn read_u16(address: u64) -> u16 {
+        unsafe { core::ptr::read_volatile(address as *const u16) }
+    }
+
+    unsafe fn read_u32(address: u64) -> u32 {
+        unsafe { core::ptr::read_volatile(address as *const u32) }
+    }
+
+    /// The device side of a request: wait until the driver offers a
+    /// request, then run `complete` with the descriptors it found.
+    fn device(fixture: &Fixture, complete: impl FnOnce(&Fixture) -> (u32, u32) + Send + 'static) {
+        let queue = Arc::clone(&fixture.queue);
+        let base = fixture.base();
+        let size = fixture.size;
+        std::thread::spawn(move || {
+            let available = queue_layout(base, size).1;
+            let used = queue_layout(base, size).2;
+            let mut spins = 0u64;
+            while unsafe { read_u16(available + 2) } == 0 {
+                spins += 1;
+                assert!(spins < 1_000_000_000, "the driver never offered a request");
+                std::hint::spin_loop();
+            }
+            let head = unsafe { read_u16(available + 4) } as u32;
+            let (identifier, length) = complete(&Fixture {
+                memory: Box::new(Page([0; 8192])),
+                request: Box::new(Page([0; 8192])),
+                notify: Box::new(0),
+                queue: Arc::clone(&queue),
+                size,
+            });
+            unsafe {
+                let entry = used + 4 + (read_u16(used + 2) as u64 % size as u64) * 8;
+                core::ptr::write_volatile(entry as *mut u32, identifier.wrapping_add(head * 0));
+                core::ptr::write_volatile((entry + 4) as *mut u32, length);
+                let next = read_u16(used + 2).wrapping_add(1);
+                core::ptr::write_volatile((used + 2) as *mut u16, next);
+            }
+        });
+    }
+
+    #[test]
+    fn the_layout_places_the_rings_one_behind_the_other() {
+        let (descriptor, available, used) = queue_layout(0x1000, 16);
+        assert_eq!(descriptor, 0x1000);
+        assert_eq!(available, 0x1000 + 16 * 16);
+        assert_eq!(used % 4, 0);
+        assert_eq!(used, available + 4 + 2 * 16);
+    }
+
+    #[test]
+    fn a_read_request_offers_three_descriptors() {
+        let fixture = Fixture::new();
+        device(&fixture, |_| (0, 512 + 1));
+        let length = fixture
+            .queue
+            .submit(fixture.header(), fixture.data(), 512, true, fixture.status())
+            .expect("the simulated device completes the request");
+        assert_eq!(length, 513);
+        unsafe {
+            let descriptors = fixture.descriptors();
+            // header: device reads it, the chain continues
+            assert_eq!(read_u32(descriptors + 8), 16);
+            assert_eq!(read_u16(descriptors + 12), DESCRIPTOR_NEXT);
+            assert_eq!(read_u16(descriptors + 14), 1);
+            // data: the device writes it, the chain continues
+            assert_eq!(read_u32(descriptors + 16 + 8), 512);
+            assert_eq!(read_u16(descriptors + 16 + 12), DESCRIPTOR_NEXT | DESCRIPTOR_WRITE);
+            assert_eq!(read_u16(descriptors + 16 + 14), 2);
+            // status: the device writes it, the chain ends
+            assert_eq!(read_u32(descriptors + 32 + 8), 1);
+            assert_eq!(read_u16(descriptors + 32 + 12), DESCRIPTOR_WRITE);
+            assert_eq!(read_u16(descriptors + 32 + 14), 0);
+            assert_eq!(read_u16(fixture.available() + 2), 1);
+        }
+        assert_eq!(*fixture.notify, 0, "the device is told which queue holds a request");
+    }
+
+    #[test]
+    fn a_flush_request_never_offers_a_zero_length_descriptor() {
+        let fixture = Fixture::new();
+        device(&fixture, |_| (0, 1));
+        let length = fixture
+            .queue
+            .submit_without_data(fixture.header(), fixture.status())
+            .expect("the simulated device completes the request");
+        assert_eq!(length, 1);
+        unsafe {
+            let descriptors = fixture.descriptors();
+            assert_eq!(read_u16(descriptors + 12), DESCRIPTOR_NEXT);
+            assert_eq!(read_u16(descriptors + 14), 1);
+            // The status is the second descriptor and ends the chain.
+            assert_eq!(read_u32(descriptors + 16 + 8), 1);
+            assert_eq!(read_u16(descriptors + 16 + 14), 0);
+            assert_ne!(read_u32(descriptors + 16 + 8), 0);
+        }
+    }
+
+    #[test]
+    fn a_device_that_never_answers_times_out_and_poisons_the_queue() {
+        let fixture = Fixture::new();
+        assert_eq!(
+            fixture
+                .queue
+                .submit(fixture.header(), fixture.data(), 512, true, fixture.status()),
+            Err(VirtioError::Timeout)
+        );
+        // The device may still own the descriptors: the queue is not reused.
+        assert_eq!(
+            fixture.queue.submit_without_data(fixture.header(), fixture.status()),
+            Err(VirtioError::QueueFailed)
+        );
+    }
+
+    #[test]
+    fn a_completion_of_another_descriptor_is_refused() {
+        let fixture = Fixture::new();
+        device(&fixture, |_| (5, 513));
+        assert_eq!(
+            fixture
+                .queue
+                .submit(fixture.header(), fixture.data(), 512, true, fixture.status()),
+            Err(VirtioError::InvalidCompletion)
+        );
+        assert_eq!(
+            fixture.queue.submit_without_data(fixture.header(), fixture.status()),
+            Err(VirtioError::QueueFailed)
+        );
+    }
+
+    #[test]
+    fn a_second_request_is_refused_while_one_is_on_its_way() {
+        let fixture = Fixture::new();
+        let queue = Arc::clone(&fixture.queue);
+        let header = fixture.header();
+        let data = fixture.data();
+        let status = fixture.status();
+        // A device that never answers keeps the first request on its way.
+        let first = std::thread::spawn(move || {
+            queue.submit(header, data, 512, true, status)
+        });
+        // Wait until the request is on its way.
+        let mut spins = 0u64;
+        while unsafe { read_u16(fixture.available() + 2) } == 0 {
+            spins += 1;
+            assert!(spins < 1_000_000_000);
+            std::hint::spin_loop();
+        }
+        assert_eq!(
+            fixture.queue.submit_without_data(fixture.header(), fixture.status()),
+            Err(VirtioError::Busy)
+        );
+        assert_eq!(first.join().unwrap(), Err(VirtioError::Timeout));
+    }
+
+    #[test]
+    fn a_queue_that_is_too_small_refuses_the_requests() {
+        let memory = Box::new(Page([0; 8192]));
+        let notify = Box::new(0u16);
+        let base = memory.0.as_ptr() as u64;
+        let (descriptor, available, used) = queue_layout(base, 16);
+        let queue = Queue::new(0, descriptor, available, used, &*notify as *const u16 as u64, 2);
+        assert_eq!(queue.submit(0x1000, 0x2000, 512, true, 0x3000), Err(VirtioError::QueueTooSmall));
+        // A flush needs two descriptors, which fits.
+        assert!(queue.submit_without_data(0x1000, 0x3000) != Err(VirtioError::QueueTooSmall));
+    }
 }

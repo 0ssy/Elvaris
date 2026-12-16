@@ -30,3 +30,11 @@ The persistent-storage integration test creates an isolated temporary data-disk 
 - No GPT partition parsing, partition selection, journaling, recovery, or filesystem expansion is provided.
 - The filesystem image remains limited to 128 logical blocks and is loaded into kernel memory.
 - The driver remains synchronous, polling-based, and single-queue.
+
+## Disks that are not a filesystem of the kernel (added in v1.1 Phase 6)
+
+A disk that holds data the kernel does not understand is never formatted
+silently: the mount fails, the kernel reports it on the serial console,
+and the files of the machine stay in memory. A read-only disk refuses the
+writes of the installation; the kernel then starts with its files in
+memory and reports it.

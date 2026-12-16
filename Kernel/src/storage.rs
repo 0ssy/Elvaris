@@ -65,8 +65,13 @@ pub fn initialize(mapper: &mut Mapper) -> Result<(), FsError> {
     };
 
     if let Err(err) = fs.mount() {
+        // The disk holds data that is not a filesystem of the kernel. It is
+        // never formatted silently: the kernel leaves the medium as it is
+        // and keeps its files in memory instead.
         unsafe {
-            crate::serial::write_str("Elvaris kernel: storage: the disk could not be mounted: ");
+            crate::serial::write_str(
+                "Elvaris kernel: storage: the disk holds an unknown filesystem, left untouched: ",
+            );
             crate::serial::write_fmt(core::format_args!("{:?}\r\n", err));
         }
         let mut memory = MemFs::new();
@@ -78,15 +83,34 @@ pub fn initialize(mapper: &mut Mapper) -> Result<(), FsError> {
     // The machine installs the system the first time it sees an empty
     // filesystem.
     let empty = fs.read_dir("/").map(|entries| entries.is_empty()).unwrap_or(false);
-    if empty {
-        for directory in DIRECTORIES {
-            fs.create_dir(directory, Permissions::directory())?;
+    if empty && on_disk {
+        match install_system(&mut fs) {
+            Ok(()) => {
+                unsafe {
+                    crate::serial::write_str(
+                        "Elvaris kernel: storage: the system was installed\r\n",
+                    );
+                }
+            }
+            Err(err) => {
+                // A read-only disk cannot hold the system. The machine starts
+                // anyway, with its files in memory: a disk that refuses the
+                // writes must not stop the boot.
+                unsafe {
+                    crate::serial::write_str(
+                        "Elvaris kernel: storage: the disk refused the writes, files are in memory: ",
+                    );
+                    crate::serial::write_fmt(core::format_args!("{:?}\r\n", err));
+                }
+                let mut memory = MemFs::new();
+                memory.mount()?;
+                install_system(&mut memory)?;
+                fs = memory;
+                on_disk = false;
+            }
         }
-        crate::user::programs::install(&mut fs)?;
-        fs.sync()?;
-        unsafe {
-            crate::serial::write_str("Elvaris kernel: storage: the system was installed\r\n");
-        }
+    } else if empty {
+        install_system(&mut fs)?;
     }
 
     unsafe {
@@ -98,6 +122,17 @@ pub fn initialize(mapper: &mut Mapper) -> Result<(), FsError> {
     }
 
     *FILESYSTEM.lock() = Some(fs);
+    Ok(())
+}
+
+/// Create the initial directories and programs of the machine and write
+/// them to the medium of the filesystem.
+fn install_system(fs: &mut MemFs) -> Result<(), FsError> {
+    for directory in DIRECTORIES {
+        fs.create_dir(directory, Permissions::directory())?;
+    }
+    crate::user::programs::install(fs)?;
+    fs.sync()?;
     Ok(())
 }
 
