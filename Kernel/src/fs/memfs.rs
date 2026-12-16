@@ -273,6 +273,10 @@ impl MemFs {
                 .write_block(index, &block)
                 .map_err(map_block_error)?;
         }
+        // A successful filesystem sync means the block device has completed
+        // its durability operation when it supports one (for example,
+        // VIRTIO_BLK_F_FLUSH).
+        self.device.flush().map_err(map_block_error)?;
         Ok(())
     }
 
