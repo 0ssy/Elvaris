@@ -225,19 +225,6 @@ impl Transport {
         // The size of the registers of the device is asked for before the
         // registers are used: the question overwrites the address of the
         // register for a moment.
-        unsafe {
-            crate::serial::write_fmt(core::format_args!(
-                "Elvaris kernel: virtio: command before=0x{:04x} after=0x{:04x}\r\n",
-                device.command(),
-                device.command()
-            ));
-            device.write32(0x14, 0xFFFF_FFFF);
-            crate::serial::write_fmt(core::format_args!(
-                "Elvaris kernel: virtio: bar 1 after write=0x{:08x}\r\n",
-                device.read32(0x14)
-            ));
-            device.write32(0x14, 0x81011000);
-        }
         let mut sizes = [0u64; 6];
         for index in 0..6usize {
             sizes[index] = bar_size(device, index as u8);
