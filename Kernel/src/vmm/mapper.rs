@@ -93,11 +93,12 @@ impl MapFlags {
         self.0
     }
 
-    /// Validate flag combinations: reject contradictory or nonsensical flags.
-    pub fn validate(bits: u64) -> Result<(), MapError> {
-        if bits & entry_flags::HUGE_PAGE != 0 {
-            return Err(MapError::HugePageUnsupported);
-        }
+    /// Validate flags for a 4 KiB leaf entry.
+    ///
+    /// Bit 7 is PAT in a 4 KiB leaf entry, but HUGE_PAGE in a PD/PDPT
+    /// entry. Since `map_page_to` always creates a 4 KiB leaf, PAT must
+    /// remain available to callers that map uncached MMIO regions.
+    pub fn validate(_bits: u64) -> Result<(), MapError> {
         Ok(())
     }
 
