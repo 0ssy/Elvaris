@@ -387,6 +387,9 @@ pub unsafe extern "C" fn elvaris_exception_entry(
             }
             let return_value = match status {
                 crate::process::ExitStatus::Exited(code) => code,
+                crate::process::ExitStatus::Killed => {
+                    crate::user::syscall::failure(crate::user::syscall::error::KILLED)
+                }
                 _ => crate::user::exec::ABNORMAL_EXIT_CODE,
             };
             if !crate::process::set_execution_return_value(pid, return_value) {

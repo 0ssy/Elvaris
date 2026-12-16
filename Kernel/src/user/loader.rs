@@ -23,11 +23,11 @@
 //!
 //! # Limitations
 //!
-//! - The image has to fit into the user code page. There is no demand
-//!   paging and no second code page.
-//! - The program is loaded at the base of the code page. There is no
+//! - The image has to fit into the user window (the code pages and the data
+//!   pages). There is no demand paging.
+//! - The program is loaded at the base of the window. There is no
 //!   relocation, so the image only runs at that address.
-//! - The arguments have to fit into the user data page.
+//! - The arguments have to fit into the argument pages of the data region.
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -36,12 +36,12 @@ use core::ptr::NonNull;
 
 use crate::fs::{FileSystem, FsError, OpenFlags};
 use crate::user::address::{
-    USER_CODE_BASE, USER_CODE_FLAGS, USER_CODE_PAGES, USER_DATA_BASE, USER_DATA_PAGES,
+    USER_ARGUMENTS_PAGES, USER_ADDRESS_SPACE_END, USER_CODE_BASE, USER_CODE_FLAGS, USER_CODE_PAGES, USER_DATA_BASE, USER_DATA_PAGES,
     USER_STACK_BASE, USER_STACK_PAGES, USER_STACK_TOP,
 };
 use crate::user::argv::Arguments;
 use crate::user::image::{ImageError, ImageHeader};
-use crate::vmm::mapper::{MapError, update_flags_current};
+use crate::vmm::mapper::{MapError, update_flags_current_range};
 use crate::vmm::page_table::PAGE_SIZE;
 
 /// The directory a program is looked up in when its name has no separator.
@@ -190,38 +190,34 @@ pub const MAX_IMAGE_SIZE: usize = 1024 * 1024;
 pub fn install(image: &[u8], arguments: &Arguments) -> Result<LoadedProgram, LoadError> {
     let header = ImageHeader::parse(image)?;
     let payload = header.payload(image);
-    let code_size = USER_CODE_PAGES as u64 * PAGE_SIZE;
-    if payload.len() as u64 > code_size {
+    let window_size = USER_ADDRESS_SPACE_END - USER_CODE_BASE;
+    if payload.len() as u64 > window_size {
         return Err(LoadError::ProgramTooLarge);
     }
 
     let block_size = arguments.block_size();
     let table_offset = align_up_bytes(block_size, 8);
     let total = table_offset + arguments.table_size();
-    if total as u64 > USER_DATA_PAGES as u64 * PAGE_SIZE {
+    if total as u64 > USER_ARGUMENTS_PAGES as u64 * PAGE_SIZE {
         return Err(LoadError::ArgumentsTooLarge);
     }
 
-    // The code page has to be writable while the program is copied into it.
-    update_flags_current(USER_CODE_BASE, crate::user::USER_CODE_WRITE_FLAGS)?;
+    // The code pages have to be writable while the program is copied into
+    // them. The whole window is cleared first, so that the program never
+    // sees the remains of the program that was there before, and so that
+    // its zeroed memory (.bss) starts as zero.
+    update_flags_current_range(USER_CODE_BASE, USER_CODE_PAGES, crate::user::USER_CODE_WRITE_FLAGS)?;
 
-    // SAFETY: the user code and data pages are mapped and writable, the
-    // payload fits into the code page, and the arguments fit into the data
-    // page.
+    // SAFETY: the user window is mapped and writable, and the payload fits
+    // into it.
     unsafe {
+        core::ptr::write_bytes(USER_CODE_BASE as *mut u8, 0, window_size as usize);
         core::ptr::copy_nonoverlapping(payload.as_ptr(), USER_CODE_BASE as *mut u8, payload.len());
-        // The rest of the page is cleared, so that the program never sees
-        // the remains of the program that was there before.
-        core::ptr::write_bytes(
-            (USER_CODE_BASE + payload.len() as u64) as *mut u8,
-            0,
-            (code_size as usize) - payload.len(),
-        );
     }
 
     // The code page becomes read-only: the program may read it and run it,
     // but it cannot write to it.
-    update_flags_current(USER_CODE_BASE, USER_CODE_FLAGS)?;
+    update_flags_current_range(USER_CODE_BASE, USER_CODE_PAGES, USER_CODE_FLAGS)?;
 
     let block = USER_DATA_BASE;
     let argv = USER_DATA_BASE + table_offset as u64;
@@ -251,10 +247,12 @@ pub fn install(image: &[u8], arguments: &Arguments) -> Result<LoadedProgram, Loa
     }
 
     // The argument vector is built on the stack: the number of the
-    // arguments, the pointers to them, and the two null pointers that end
-    // the vector and the auxiliary vector.
+    // arguments (one word), the pointers to them (one word each), and the
+    // two null pointers that end the vector and the auxiliary vector. The
+    // frame is 16-byte aligned, so that the program starts with a stack
+    // pointer that follows the System V ABI.
     let argc = arguments.len() as u64;
-    let frame_size = align_up(16 + (arguments.len() * 8) as u64, 16);
+    let frame_size = align_up(((arguments.len() + 3) * 8) as u64, 16);
     let stack_pointer = USER_STACK_TOP - frame_size;
 
     // SAFETY: the stack pages are mapped and writable, and the frame fits
@@ -361,7 +359,7 @@ pub fn save_window() -> Result<WindowImage, LoadError> {
 /// The code page is made writable for the copy and read-only again
 /// afterwards, so that the program cannot change its own code.
 pub fn restore_window(image: &WindowImage) -> Result<(), LoadError> {
-    update_flags_current(USER_CODE_BASE, crate::user::USER_CODE_WRITE_FLAGS)?;
+    update_flags_current_range(USER_CODE_BASE, USER_CODE_PAGES, crate::user::USER_CODE_WRITE_FLAGS)?;
 
     let destinations = [
         (
@@ -392,6 +390,6 @@ pub fn restore_window(image: &WindowImage) -> Result<(), LoadError> {
         offset += length;
     }
 
-    update_flags_current(USER_CODE_BASE, USER_CODE_FLAGS)?;
+    update_flags_current_range(USER_CODE_BASE, USER_CODE_PAGES, USER_CODE_FLAGS)?;
     Ok(())
 }

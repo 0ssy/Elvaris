@@ -22,7 +22,7 @@
 use core::mem::offset_of;
 
 /// Size of the stack used for double faults.
-pub const IST_STACK_SIZE: usize = 16 * 1024;
+pub const IST_STACK_SIZE: usize = 64 * 1024;
 
 /// Index of the interrupt stack table entry used for double faults.
 ///

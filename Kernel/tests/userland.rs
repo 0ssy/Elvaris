@@ -31,7 +31,7 @@ const COMMANDS: &[&str] = &[
     "exit",
 ];
 
-/// Markers the machine must show for a working userland.
+/// Markers the machine must show for a working userland, in this order.
 const REQUIRED_MARKERS: &[&str] = &[
     // The filesystem and the first program of the machine.
     "Elvaris kernel: storage: the filesystem is mounted",
@@ -39,18 +39,17 @@ const REQUIRED_MARKERS: &[&str] = &[
     // The shell of the userland.
     "Elvaris shell. Type help for the commands.",
     // The built-in commands.
-    "commands: help pwd ls cat echo ps mem clear shutdown reboot exit",
-    "Elvaris kernel: ps: pid state name",
-    "Elvaris kernel: ps: 1 waiting /init",
-    "Elvaris kernel: ps: 2 running /bin/sh",
-    "Elvaris kernel: mem: frames total=",
-    "Elvaris kernel: mem: heap capacity=",
-    // A program of the filesystem, started by the shell.
+    "commands: help pwd cd echo mem sync clear true false exit shutdown reboot",
+    "programs: ls cat mkdir rm touch cp mv chmod chown ps kill dmesg mount umount mkfs runas",
+    // The programs of the filesystem, started by the shell.
+    " PID PPID    UID STATE     NAME",
+    "running   /bin/ps",
+    "memory: ",
+    // The commands that do not work.
+    "cat: /nope: no such file or directory",
+    "sh: nosuchcommand: command not found",
     "Hello from the Elvaris userland!",
     "exit status: 0",
-    // The commands that do not work.
-    "sh: the command was not found",
-    "sh: the file could not be read",
     // The end of the userland.
     "Elvaris kernel: user: the userland ended",
 ];
@@ -72,6 +71,13 @@ fn the_shell_runs_the_commands_of_the_user() {
     let output = run_qemu_session(image.as_path(), COMMANDS).expect("failed to launch QEMU");
 
     assert_boot_success(&output, REQUIRED_MARKERS);
+    let mut position = 0usize;
+    for marker in REQUIRED_MARKERS {
+        let found = output.stdout[position..]
+            .find(marker)
+            .unwrap_or_else(|| panic!("missing marker {:?} after offset {}; {}", marker, position, output.describe()));
+        position += found + marker.len();
+    }
 
     for marker in FORBIDDEN_MARKERS {
         assert!(
@@ -107,12 +113,12 @@ fn the_shell_answers_the_built_in_commands() {
     // The answer of `ls` holds the entries of the root, the answer of
     // `ls /bin` holds the programs of the filesystem.
     assert!(
-        output.stdout.contains("finit"),
+        output.stdout.contains("bin/\r\ndev/\r\netc/\r\ninit\r\ntmp/"),
         "the listing of the root does not hold the init program; {}",
         output.describe()
     );
     assert!(
-        output.stdout.contains("fhello"),
+        output.stdout.contains("false\r\nhello\r\nkill\r\nls\r\nmkdir"),
         "the listing of /bin does not hold the hello program; {}",
         output.describe()
     );

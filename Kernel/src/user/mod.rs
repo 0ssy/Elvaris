@@ -136,7 +136,10 @@ pub fn load_program(mapper: &mut Mapper) -> Result<(), UserError> {
 
     // The code page becomes read-only: the program may read it and run it,
     // but it cannot write to it.
-    mapper.update_flags(address::USER_CODE_BASE, USER_CODE_FLAGS)?;
+    for index in 0..address::USER_CODE_PAGES {
+        let page = address::USER_CODE_BASE + (index as u64) * crate::vmm::page_table::PAGE_SIZE;
+        mapper.update_flags(page, USER_CODE_FLAGS)?;
+    }
 
     Ok(())
 }
@@ -199,7 +202,7 @@ pub fn start_userland() -> Result<Outcome, UserError> {
                     serial::write_str(
                         "Elvaris kernel: user: the first program could not be read: ",
                     );
-                    serial::write_str(exec::load_error_description(error));
+                    { let description = exec::load_error_description(error); serial::write_str(&description); }
                     serial::write_newline();
                 }
                 return Err(UserError::ProgramNotFound);
@@ -241,7 +244,7 @@ pub fn start_userland() -> Result<Outcome, UserError> {
             verify_userland_resource_baseline(resource_baseline);
             unsafe {
                 serial::write_str("Elvaris kernel: user: the userland could not run: ");
-                serial::write_str(exec::load_error_description(error));
+                { let description = exec::load_error_description(error); serial::write_str(&description); }
                 serial::write_newline();
             }
             Err(UserError::ProgramNotFound)

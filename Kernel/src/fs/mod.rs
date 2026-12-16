@@ -64,13 +64,14 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+pub mod format;
 pub mod memfs;
 pub mod path;
 
 #[cfg(test)]
 mod tests;
 
-pub use memfs::MemFs;
+pub use memfs::{Medium, MemFs};
 pub use path::PathError;
 
 /// The errors a filesystem reports.
@@ -100,6 +101,14 @@ pub enum FsError {
     NotMounted,
     /// The operation is not supported by this filesystem.
     Unsupported,
+    /// The medium is not formatted: the kernel never formats it on its own.
+    NotFormatted,
+    /// The medium is damaged, or it does not hold a valid filesystem.
+    Corrupt,
+    /// The filesystem is mounted read-only.
+    ReadOnly,
+    /// The medium has no free space.
+    Full,
 }
 
 impl FsError {
@@ -118,6 +127,10 @@ impl FsError {
             FsError::InvalidArgument => "the arguments are not valid",
             FsError::NotMounted => "the filesystem is not mounted",
             FsError::Unsupported => "the operation is not supported",
+            FsError::NotFormatted => "the medium is not formatted",
+            FsError::Corrupt => "the medium is damaged",
+            FsError::ReadOnly => "the filesystem is read-only",
+            FsError::Full => "the medium is full",
         }
     }
 }
@@ -310,6 +323,8 @@ pub struct FileMetadata {
     pub owner: Owner,
     /// The permissions of the object.
     pub permissions: Permissions,
+    /// The timestamps of the object.
+    pub timestamps: memfs::Timestamps,
 }
 
 /// An entry of a directory.
@@ -334,6 +349,10 @@ pub struct OpenFlags {
     pub truncate: bool,
     /// The file may be executed.
     pub execute: bool,
+    /// Every write goes to the end of the file.
+    pub append: bool,
+    /// The open fails when the file exists already.
+    pub exclusive: bool,
 }
 
 impl OpenFlags {
@@ -345,6 +364,8 @@ impl OpenFlags {
             create: false,
             truncate: false,
             execute: false,
+            append: false,
+            exclusive: false,
         }
     }
 
@@ -356,6 +377,8 @@ impl OpenFlags {
             create: false,
             truncate: false,
             execute: false,
+            append: false,
+            exclusive: false,
         }
     }
 
@@ -367,6 +390,8 @@ impl OpenFlags {
             create: false,
             truncate: false,
             execute: false,
+            append: false,
+            exclusive: false,
         }
     }
 
@@ -379,6 +404,8 @@ impl OpenFlags {
             create: true,
             truncate: false,
             execute: false,
+            append: false,
+            exclusive: false,
         }
     }
 
@@ -390,6 +417,8 @@ impl OpenFlags {
             create: true,
             truncate: false,
             execute: false,
+            append: false,
+            exclusive: false,
         }
     }
 
@@ -401,6 +430,8 @@ impl OpenFlags {
             create: true,
             truncate: true,
             execute: false,
+            append: false,
+            exclusive: false,
         }
     }
 
@@ -508,6 +539,21 @@ pub trait FileSystem {
 
     /// Change the permissions of an object.
     fn set_permissions(&mut self, path: &str, permissions: Permissions) -> Result<(), FsError>;
+
+    /// Rename an object, or move it to another directory.
+    ///
+    /// An existing file at the destination is replaced; an existing empty
+    /// directory is replaced by a directory. A directory cannot be moved
+    /// into itself.
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), FsError>;
+
+    /// Change the owner of an object.
+    fn set_owner(&mut self, path: &str, uid: u32, gid: u32) -> Result<(), FsError>;
+
+    /// Change the size of an open file.
+    ///
+    /// A file that grows is filled with zero bytes.
+    fn truncate(&mut self, handle: FileHandle, size: u64) -> Result<(), FsError>;
 
     /// Whether an object exists.
     fn exists(&mut self, path: &str) -> bool;

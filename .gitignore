@@ -22,3 +22,4 @@ qemu-stderr.txt
 
 # Kilo local state
 .kilo/
+userland/target

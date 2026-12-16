@@ -44,7 +44,7 @@ use crate::user::session::{self, Outcome, USER_RFLAGS, USER_RPL};
 /// The size of the stack the events of a nested program are handled on.
 ///
 /// The stack belongs to the kernel: the user program never touches it.
-pub const NESTED_INTERRUPT_STACK_SIZE: usize = 16 * 1024;
+pub const NESTED_INTERRUPT_STACK_SIZE: usize = 64 * 1024;
 
 /// The result of running a program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,20 +72,22 @@ pub fn exit_code(outcome: Outcome) -> u64 {
 }
 
 /// A short description of the reason a program could not be loaded.
-pub fn load_error_description(error: LoadError) -> &'static str {
+pub fn load_error_description(error: LoadError) -> alloc::string::String {
+    use alloc::format;
     match error {
         LoadError::NotFound => "there is no such program",
         LoadError::NotAFile => "the path does not name a file",
         LoadError::PermissionDenied => "the program may not be run",
         LoadError::IoError => "the medium failed",
-        LoadError::InvalidImage(_) => "the image is not a program image",
-        LoadError::ProgramTooLarge => "the program does not fit into the code page",
-        LoadError::ArgumentsTooLarge => "the arguments do not fit into the data page",
+        LoadError::InvalidImage(image) => return format!("the image is not a program image: {image:?}"),
+        LoadError::ProgramTooLarge => "the program does not fit into the user window",
+        LoadError::ArgumentsTooLarge => "the arguments do not fit into the argument pages",
         LoadError::OutOfMemory => "the kernel heap is full",
         LoadError::CleanupFailed => "resource cleanup failed",
-        LoadError::Mapping(_) => "the virtual memory subsystem refused the mapping",
+        LoadError::Mapping(error) => return format!("the virtual memory subsystem refused the mapping: {error:?}"),
         LoadError::InvalidPath => "the path is not valid",
     }
+    .into()
 }
 
 /// A program that is ready to be run.

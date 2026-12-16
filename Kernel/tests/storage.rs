@@ -20,11 +20,21 @@ fn a_data_disk_keeps_the_filesystem_across_reboots() {
     let disk = directory.file("data.img");
     create_data_disk(&disk, DATA_DISK_SIZE).expect("create empty data disk");
 
-    let first = run_qemu_session_with_disk(image.as_path(), Some(disk.as_path()), EXIT)
-        .expect("launch first QEMU boot with data disk");
+    // The first boot installs the filesystem and writes a file into it.
+    let first = run_qemu_session_with_disk(
+        image.as_path(),
+        Some(disk.as_path()),
+        &["echo hello from the disk > /tmp/note", "sync", "cat /tmp/note", "exit"],
+    )
+    .expect("launch first QEMU boot with data disk");
     assert!(
         first.is_success(),
         "first QEMU boot failed; {}",
+        first.describe()
+    );
+    assert!(
+        first.stdout.contains("Elvaris kernel: storage: the system was installed"),
+        "the first boot did not initialize the empty data disk; {}",
         first.describe()
     );
     assert!(
@@ -33,26 +43,41 @@ fn a_data_disk_keeps_the_filesystem_across_reboots() {
         first.describe()
     );
     assert!(
-        first.stdout.contains("Elvaris kernel: storage: the system was installed"),
-        "the first boot did not initialize the empty data disk; {}",
+        first.stdout.contains("hello from the disk"),
+        "the file could not be read back on the first boot; {}",
         first.describe()
     );
 
-    let second = run_qemu_session_with_disk(image.as_path(), Some(disk.as_path()), EXIT)
-        .expect("launch second QEMU boot with the same data disk");
+    // The second boot finds the filesystem and the file of the first boot.
+    let second = run_qemu_session_with_disk(
+        image.as_path(),
+        Some(disk.as_path()),
+        &["cat /tmp/note", "exit"],
+    )
+    .expect("launch second QEMU boot with the same data disk");
     assert!(
         second.is_success(),
         "second QEMU boot failed; {}",
         second.describe()
     );
     assert!(
-        second.stdout.contains("Elvaris kernel: storage: the filesystem is on the disk"),
+        second.stdout.contains("Elvaris kernel: storage: mounted:"),
         "the second boot did not remount the persistent data disk; {}",
+        second.describe()
+    );
+    assert!(
+        second.stdout.contains("Elvaris kernel: storage: the filesystem is on the disk"),
+        "the second boot did not use the disk; {}",
         second.describe()
     );
     assert!(
         !second.stdout.contains("Elvaris kernel: storage: the system was installed"),
         "the second boot reinitialized the disk instead of loading its filesystem; {}",
+        second.describe()
+    );
+    assert!(
+        second.stdout.contains("hello from the disk"),
+        "the file of the first boot is missing after the reboot; {}",
         second.describe()
     );
 }
@@ -106,7 +131,7 @@ fn an_unknown_disk_is_never_formatted_silently() {
     assert!(
         output
             .stdout
-            .contains("Elvaris kernel: storage: the disk holds an unknown filesystem, left untouched"),
+            .contains("Elvaris kernel: storage: the data disk holds an unknown filesystem; it is left untouched"),
         "the boot did not report the unknown disk; {}",
         output.describe()
     );

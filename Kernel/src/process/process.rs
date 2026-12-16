@@ -63,6 +63,8 @@ pub struct RejectInfo {
 pub enum ExitStatus {
     Pending,
     Exited(u64),
+    /// The program was stopped by the `kill` system call.
+    Killed,
     Faulted(FaultInfo),
     Rejected(RejectInfo),
 }
@@ -72,6 +74,7 @@ impl ExitStatus {
         match self {
             ExitStatus::Pending => "pending",
             ExitStatus::Exited(_) => "exited",
+            ExitStatus::Killed => "killed",
             ExitStatus::Faulted(_) => "faulted",
             ExitStatus::Rejected(_) => "rejected",
         }
@@ -101,8 +104,166 @@ pub struct SecurityIdentity {
 
 pub const MAX_RESOURCES: usize = 8;
 
+/// The first file descriptor that is not one of the three standard ones.
+pub const FIRST_FD: usize = 3;
+
+/// The number of file descriptors a process may hold, the standard ones
+/// included.
+pub const MAX_FDS: usize = FIRST_FD + MAX_RESOURCES;
+
+
+/// What a file descriptor stands for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FdSlot {
+    /// The descriptor is closed.
+    Closed,
+    /// The standard input, output or error of the machine.
+    Console,
+    /// A handle of the filesystem.
+    File(u32),
+}
+
+/// The file descriptors of a process.
+///
+/// Descriptors 0, 1 and 2 are the console. A program can replace them with
+/// a file with `dup2`, which is how the shell redirects the output of a
+/// program. Every descriptor that stands for a file holds a handle of the
+/// filesystem; two descriptors that `dup` created hold two handles that
+/// share one description, so they share the position in the file.
+#[derive(Debug, Clone)]
+pub struct FdTable {
+    slots: [FdSlot; MAX_FDS],
+    /// The file handles the descriptors hold, without repetition.
+    pub resources: ResourceTable,
+}
+
+impl FdTable {
+    /// A table with the three standard descriptors on the console.
+    pub const fn console() -> Self {
+        let mut slots = [FdSlot::Closed; MAX_FDS];
+        slots[0] = FdSlot::Console;
+        slots[1] = FdSlot::Console;
+        slots[2] = FdSlot::Console;
+        Self {
+            slots,
+            resources: ResourceTable::empty(),
+        }
+    }
+
+    /// What the descriptor stands for. A closed or invalid descriptor is
+    /// `None`.
+    pub fn get(&self, fd: u64) -> Option<FdSlot> {
+        let index = usize::try_from(fd).ok()?;
+        match self.slots.get(index) {
+            Some(FdSlot::Closed) | None => None,
+            Some(slot) => Some(*slot),
+        }
+    }
+
+    /// The handle of a descriptor that stands for a file.
+    pub fn handle(&self, fd: u64) -> Option<u32> {
+        match self.get(fd) {
+            Some(FdSlot::File(handle)) => Some(handle),
+            _ => None,
+        }
+    }
+
+    /// The number of file descriptors that stand for a file.
+    pub fn file_count(&self) -> usize {
+        self.resources.count
+    }
+
+    /// Give a handle a free descriptor. The descriptor is the lowest one
+    /// that is not in use, the standard ones included.
+    pub fn install(&mut self, handle: u32) -> Result<usize, ResourceTableInsertError> {
+        self.resources.try_add_handle(handle)?;
+        for fd in FIRST_FD..MAX_FDS {
+            if self.slots[fd] == FdSlot::Closed {
+                self.slots[fd] = FdSlot::File(handle);
+                return Ok(fd);
+            }
+        }
+        // The resources and the slots have the same size, so this is
+        // unreachable; the rollback keeps the table consistent anyway.
+        self.resources.remove_handle(handle);
+        Err(ResourceTableInsertError::Capacity)
+    }
+
+    /// Put a slot into a descriptor. The old slot is returned so the caller
+    /// can close the handle it held.
+    pub fn set(&mut self, fd: usize, slot: FdSlot) -> Option<FdSlot> {
+        let old = self.slots.get(fd).copied()?;
+        self.slots[fd] = slot;
+        Some(old)
+    }
+
+    /// Remove from the resources the handles that no descriptor holds any
+    /// more. The handles are written into `released`; the caller closes them
+    /// in the filesystem.
+    pub fn prune(&mut self, released: &mut [u32; MAX_RESOURCES]) -> usize {
+        let mut count = 0;
+        for index in 0..MAX_RESOURCES {
+            if !self.resources.used[index] {
+                continue;
+            }
+            let handle = self.resources.handles[index];
+            if !self.slots.iter().any(|slot| *slot == FdSlot::File(handle)) {
+                self.resources.used[index] = false;
+                self.resources.handles[index] = 0;
+                self.resources.count -= 1;
+                released[count] = handle;
+                count += 1;
+            }
+        }
+        debug_assert!(self.is_consistent());
+        count
+    }
+
+    /// The slot of a descriptor.
+    pub fn slot(&self, fd: usize) -> Option<FdSlot> {
+        self.slots.get(fd).copied()
+    }
+
+    /// Forget every descriptor. The handles are not closed: the caller
+    /// closes them first.
+    pub fn clear(&mut self) {
+        self.slots = [FdSlot::Closed; MAX_FDS];
+        self.resources.clear();
+    }
+
+    pub fn is_consistent(&self) -> bool {
+        if !self.resources.is_consistent() {
+            return false;
+        }
+        // Every handle that a descriptor holds is registered, and every
+        // registered handle is held by at least one descriptor. A program
+        // may replace the standard descriptors with files (`dup2`), so a
+        // descriptor below [`FIRST_FD`] may hold a handle as well.
+        for (fd, slot) in self.slots.iter().enumerate() {
+            if let FdSlot::File(handle) = slot {
+                if !self.resources.contains_handle(*handle) {
+                    return false;
+                }
+            }
+        }
+        for index in 0..MAX_RESOURCES {
+            if self.resources.used[index]
+                && !self
+                    .slots
+                    .iter()
+                    .any(|slot| *slot == FdSlot::File(self.resources.handles[index]))
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 /// The maximum number of frames a process owns, tracked for cleanup.
-pub const MAX_OWNED_FRAMES: usize = 16;
+/// The number of frames one address space may own: the user window is
+/// 32 pages, and the page tables of the window need a few more.
+pub const MAX_OWNED_FRAMES: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct ResourceTable {
@@ -239,7 +400,13 @@ pub struct ProgramDescriptor {
     pub entry: u64,
 }
 
-pub const KERNEL_STACK_SIZE: usize = 16 * 1024;
+/// Size of the kernel stack of a user process.
+///
+/// The kernel runs the system calls and interrupts of a user process on
+/// this stack. Deep call chains (the address-space setup, the program
+/// loader, formatting) need more than the sixteen kilobytes the first
+/// design reserved; the heap has room for 64 KiB per process.
+pub const KERNEL_STACK_SIZE: usize = 64 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct ExecutionContext {
@@ -304,7 +471,8 @@ pub struct Process {
     pub execution_context: Option<Arc<Mutex<ExecutionContext>>>,
     pub thread: UserThread,
     pub program: ProgramDescriptor,
-    pub resources: ResourceTable,
+    /// The open file descriptors of the process.
+    pub fds: FdTable,
     pub interrupt_stack: u64,
     pub frames_owned: u64,
     pub syscalls: u64,
@@ -317,6 +485,7 @@ impl Process {
         self.status = status;
         self.state = match status {
             ExitStatus::Exited(_) => ProcessState::Exited,
+            ExitStatus::Killed => ProcessState::Exited,
             ExitStatus::Faulted(_) => ProcessState::Faulted,
             ExitStatus::Rejected(_) => ProcessState::Faulted,
             ExitStatus::Pending => ProcessState::Exited,

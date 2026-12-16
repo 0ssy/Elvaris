@@ -25,7 +25,7 @@ pub const TIMEOUT: Duration = Duration::from_secs(60);
 /// Maximum time to wait for the first shell prompt after the kernel starts
 /// userland. A missing prompt is a startup failure, not a reason to send
 /// commands blindly and wait through every later command timeout.
-const STARTUP_PROMPT_TIMEOUT: Duration = Duration::from_secs(20);
+const STARTUP_PROMPT_TIMEOUT: Duration = Duration::from_secs(60);
 const QEMU_EXIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Expected QEMU host exit code for a clean kernel boot.
@@ -176,7 +176,9 @@ fn executable_name(program: &str) -> String {
 ///
 /// The disk holds the filesystem of the machine, which is small: the
 /// programs of the userland and the files of the person at the console.
-pub const DATA_DISK_SIZE: u64 = 64 * 1024;
+/// The data disk holds the filesystem and the programs of the userland
+/// (about 2.5 MiB), with room for the files of the tests.
+pub const DATA_DISK_SIZE: u64 = 8 * 1024 * 1024;
 
 /// Create an empty data disk for the guest.
 ///

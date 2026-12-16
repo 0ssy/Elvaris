@@ -82,11 +82,15 @@ fn create_with_allocator(
             mapper.retarget(process_root);
             mapper.clear_pml4_entry(pml4_index(USER_CODE_BASE))?;
 
-            mapper.map_page(
-                USER_CODE_BASE,
-                crate::user::USER_CODE_WRITE_FLAGS,
-            )?;
-            mapper.map_page(USER_DATA_BASE, USER_DATA_FLAGS)?;
+            for index in 0..crate::user::address::USER_CODE_PAGES {
+                mapper.map_page(
+                    USER_CODE_BASE + index as u64 * PAGE_SIZE,
+                    crate::user::USER_CODE_WRITE_FLAGS,
+                )?;
+            }
+            for index in 0..crate::user::address::USER_DATA_PAGES {
+                mapper.map_page(USER_DATA_BASE + index as u64 * PAGE_SIZE, USER_DATA_FLAGS)?;
+            }
             for index in 0..USER_STACK_PAGES {
                 mapper.map_page(
                     USER_STACK_BASE + index as u64 * PAGE_SIZE,

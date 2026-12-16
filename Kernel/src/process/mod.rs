@@ -221,7 +221,7 @@ fn register_process(
             stack_pointer: 0,
         },
         program: crate::process::process::ProgramDescriptor { entry },
-        resources: crate::process::process::ResourceTable::empty(),
+        fds: crate::process::process::FdTable::console(),
         interrupt_stack: 0,
         frames_owned: 0,
         syscalls: 0,
@@ -292,8 +292,8 @@ pub fn add_open_handle(pid: ProcessId, handle: u32) -> Result<(), ProcessResourc
     let process = table
         .get_mut(pid)
         .ok_or(ProcessResourceError::ProcessNotFound)?;
-    match process.resources.try_add_handle(handle) {
-        Ok(()) => Ok(()),
+    match process.fds.install(handle) {
+        Ok(_fd) => Ok(()),
         Err(ResourceTableInsertError::Duplicate) => {
             Err(ProcessResourceError::DuplicateHandle)
         }
@@ -306,7 +306,7 @@ pub fn remove_open_handle(pid: ProcessId, handle: u32) -> Result<(), ProcessReso
     let process = table
         .get_mut(pid)
         .ok_or(ProcessResourceError::ProcessNotFound)?;
-    if process.resources.remove_handle(handle) {
+    if process.fds.resources.remove_handle(handle) {
         Ok(())
     } else {
         Err(ProcessResourceError::HandleNotOwned)
@@ -317,14 +317,137 @@ pub fn owns_open_handle(pid: ProcessId, handle: u32) -> bool {
     TABLE
         .lock()
         .get(pid)
-        .is_some_and(|process| process.resources.contains_handle(handle))
+        .is_some_and(|process| process.fds.resources.contains_handle(handle))
+}
+
+/// The number of descriptors a process may hold, the standard ones
+/// included.
+pub use crate::process::process::MAX_FDS;
+
+/// What a change of a descriptor did: the slot that was there before, and
+/// the handles that no descriptor holds any more and that the caller has to
+/// close in the filesystem.
+#[derive(Debug, Clone, Copy)]
+pub struct FdChange {
+    pub old: Option<crate::process::process::FdSlot>,
+    pub released: [u32; MAX_RESOURCES],
+    pub released_count: usize,
+}
+
+impl FdChange {
+    pub const fn none() -> Self {
+        Self {
+            old: None,
+            released: [0; MAX_RESOURCES],
+            released_count: 0,
+        }
+    }
+
+    /// The handles to close, in the filesystem.
+    pub fn handles(&self) -> &[u32] {
+        &self.released[..self.released_count]
+    }
+}
+
+/// The errors of a change of a descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FdError {
+    ProcessNotFound,
+    InvalidDescriptor,
+    HandleLimit,
+    DuplicateHandle,
+}
+
+/// What a descriptor of a process stands for.
+pub fn fd_slot(pid: ProcessId, fd: u64) -> Option<crate::process::process::FdSlot> {
+    TABLE.lock().get(pid).and_then(|process| process.fds.get(fd))
+}
+
+/// Give a handle of the filesystem a free descriptor of a process.
+pub fn install_fd(pid: ProcessId, handle: u32) -> Result<u64, FdError> {
+    let mut table = TABLE.lock();
+    let process = table.get_mut(pid).ok_or(FdError::ProcessNotFound)?;
+    match process.fds.install(handle) {
+        Ok(fd) => Ok(fd as u64),
+        Err(ResourceTableInsertError::Duplicate) => Err(FdError::DuplicateHandle),
+        Err(ResourceTableInsertError::Capacity) => Err(FdError::HandleLimit),
+    }
+}
+
+/// Put a slot into a descriptor. When the slot is a file, `handle` is the
+/// handle of the filesystem the descriptor holds; it is registered for the
+/// process. The handles that the change released are returned in the
+/// result.
+pub fn set_fd(
+    pid: ProcessId,
+    fd: u64,
+    slot: crate::process::process::FdSlot,
+    handle: Option<u32>,
+) -> Result<FdChange, FdError> {
+    use crate::process::process::FdSlot;
+    let mut table = TABLE.lock();
+    let process = table.get_mut(pid).ok_or(FdError::ProcessNotFound)?;
+    let index = usize::try_from(fd).map_err(|_| FdError::InvalidDescriptor)?;
+    if index >= MAX_FDS {
+        return Err(FdError::InvalidDescriptor);
+    }
+    if process.fds.slot(index).is_none() && matches!(slot, FdSlot::Closed) {
+        // Closing a descriptor that is not open is an error, as it is in
+        // the classic systems.
+        return Err(FdError::InvalidDescriptor);
+    }
+    if let Some(handle) = handle {
+        process
+            .fds
+            .resources
+            .try_add_handle(handle)
+            .map_err(|error| match error {
+                ResourceTableInsertError::Duplicate => FdError::DuplicateHandle,
+                ResourceTableInsertError::Capacity => FdError::HandleLimit,
+            })?;
+    }
+    let old = process.fds.set(index, slot);
+    let mut change = FdChange {
+        old,
+        ..FdChange::none()
+    };
+    change.released_count = process.fds.prune(&mut change.released);
+    Ok(change)
+}
+
+/// Change the identity of a process. Only the owner of the machine may do it.
+pub fn set_identity(pid: ProcessId, uid: u64, gid: u64) -> bool {
+    let mut table = TABLE.lock();
+    let Some(process) = table.get_mut(pid) else {
+        return false;
+    };
+    process.security.uid = uid;
+    process.security.gid = gid;
+    true
+}
+
+/// The number of file descriptors that the process that runs now holds,
+/// the standard ones excluded. `None` when no program runs.
+pub fn open_handles_of_current() -> Option<usize> {
+    let pid = current_process()?;
+    TABLE
+        .lock()
+        .get(pid)
+        .map(|process| process.fds.file_count())
+}
+
+/// The identity of the process that is running now.
+pub fn current_identity() -> Option<(u64, u64)> {
+    let pid = current_process()?;
+    let process = find(pid)?;
+    Some((process.security.uid, process.security.gid))
 }
 
 pub fn process_resource_table_is_consistent(pid: ProcessId) -> bool {
     TABLE
         .lock()
         .get(pid)
-        .is_some_and(|process| process.resources.is_consistent())
+        .is_some_and(|process| process.fds.is_consistent())
 }
 
 /// Save a process's complete interrupt return frame.
@@ -595,7 +718,7 @@ pub fn reap(pid: ProcessId) -> bool {
             return false;
         }
     }
-    let (handles, handle_count) = collect_open_handles(&table.processes[process_index].resources);
+    let (handles, handle_count) = collect_open_handles(&table.processes[process_index].fds.resources);
     drop(table);
 
     let mut closed = [false; MAX_RESOURCES];
@@ -621,7 +744,7 @@ pub fn reap(pid: ProcessId) -> bool {
         return false;
     };
     let failed_closes = apply_closed_handle_results(
-        &mut table.processes[process_index].resources,
+        &mut table.processes[process_index].fds.resources,
         &handles,
         &closed,
         handle_count,
@@ -651,7 +774,7 @@ pub fn reap(pid: ProcessId) -> bool {
     if let Some(slot) = deferred_slot {
         deferred[slot] = process.execution_context.take();
     }
-    process.resources.clear();
+    process.fds.clear();
     process.state = ProcessState::Reaped;
     process.wait_target = None;
     process.wake_result = None;
@@ -955,7 +1078,7 @@ pub fn current_process() -> Option<ProcessId> {
 /// Resource usage snapshot for a process.
 pub fn resource_usage(pid: ProcessId) -> Option<(usize, u64, u64)> {
     let table = TABLE.lock();
-    table.processes.iter().find(|p| p.id == pid).map(|p| (p.resources.count, p.frames_owned, p.syscalls))
+    table.processes.iter().find(|p| p.id == pid).map(|p| (p.fds.file_count(), p.frames_owned, p.syscalls))
 }
 
 /// Count open handles and owned address-space frames across the process table.
@@ -963,7 +1086,7 @@ pub fn resource_totals() -> (usize, usize) {
     let table = TABLE.lock();
     table.processes.iter().fold((0, 0), |(handles, frames), process| {
         (
-            handles + process.resources.count,
+            handles + process.fds.file_count(),
             frames + process.address_space.owned_frames_count,
         )
     })
@@ -972,7 +1095,7 @@ pub fn resource_totals() -> (usize, usize) {
 pub fn resource_accounting_is_consistent() -> bool {
     let table = TABLE.lock();
     table.processes.iter().all(|process| {
-        process.resources.is_consistent()
+        process.fds.is_consistent()
             && process.frames_owned == process.address_space.owned_frames_count as u64
             && process.address_space.owned_count == process.address_space.owned_frames_count
     })
@@ -1033,7 +1156,7 @@ pub fn resource_snapshot() -> ResourceSnapshot {
             if process.address_space.user_pages != 0 {
                 user_stacks += 1;
             }
-            open_handles += process.resources.count;
+            open_handles += process.fds.file_count();
             if process.execution_context.is_some() {
                 kernel_stacks += 1;
             }
@@ -1219,7 +1342,7 @@ fn process_info(table: &ProcessTable, process: &Process) -> ProcessInfo {
         started_at_tick: process.started_at_tick,
         cpu_ticks: process.cpu_ticks,
         memory_bytes,
-        handles: process.resources.count,
+        handles: process.fds.file_count(),
         child_count: table
             .processes
             .iter()
