@@ -228,6 +228,7 @@ pub fn start_userland() -> Result<Outcome, UserError> {
         Ok(result) => {
             crate::process::finish(pid, exit_status(result.outcome));
             crate::process::reap(pid);
+            reap_leftover_processes();
             verify_userland_resource_baseline(resource_baseline);
             unsafe {
                 serial::write_str("Elvaris kernel: user: the userland ended: outcome=");
@@ -248,6 +249,24 @@ pub fn start_userland() -> Result<Outcome, UserError> {
                 serial::write_newline();
             }
             Err(UserError::ProgramNotFound)
+        }
+    }
+}
+
+/// Reap every process that is still in the table when the userland ends.
+///
+/// When init ends, no process runs any more. Orphaned children of init are
+/// given to init while the userland runs; a process that is still in the
+/// table here has no parent that could wait for it. Reaping it releases its
+/// pages, frames and handles, and restores the resource baseline.
+fn reap_leftover_processes() {
+    for pid in crate::process::pids() {
+        if crate::process::reap(pid) {
+            unsafe {
+                serial::write_str("Elvaris kernel: process: reaped orphan pid=");
+                serial::write_fmt(core::format_args!("{}", pid.0));
+                serial::write_newline();
+            }
         }
     }
 }

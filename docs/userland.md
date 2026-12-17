@@ -54,7 +54,7 @@ It is written for anyone who adds a program or reads one.
 
 | Program | Path | What it does | Exit status |
 |---------|------|--------------|-------------|
-| `init` | `/init` | starts the shell and waits for it | 0 |
+| `init` | `/init` | the service supervisor: reads `/etc/services`, starts the services in order, restarts them by policy, reports terminal failures (see `docs/phase9-service-lifecycle.md`) | 0, or 1 when a service failed or the manifest is invalid |
 | `sh` | `/bin/sh` | the shell: built-ins, programs, redirection | 0, or the status of the last command |
 | `echo` | `/bin/echo` | writes its arguments | 0 |
 | `pwd` | `/bin/pwd` | writes the working directory of the shell (`/`) | 0 |
@@ -99,7 +99,10 @@ the child and reports its status.
 | medium failure | message with the error text, exit status 1 |
 | program not found by the shell | `sh: name: command not found`, the shell continues |
 | program that faults | the kernel ends it with status 255; the shell continues and reports the status |
-| `exit` | the shell ends; init ends; the kernel restores its baseline |
+| `exit` | the shell ends; init reaps the remaining children and ends; the kernel restores its baseline |
+| invalid service manifest | init prints `init: manifest: ...` and the `init: recovery:` lines, starts one shell without services, ends with status 1 |
+| service that fails past its restart limit | init prints `init: recovery: service name failed: ...`, never restarts it again, and keeps the session running; init ends with status 1 |
+| child left to init by a process that ended | init reaps it at the end of the session (`init: orphan pid=... exited with status ...; reaped`) |
 
 ## Test mapping
 
@@ -111,6 +114,8 @@ the child and reports its status.
 | persistence of a file written by the shell | `Kernel/tests/storage.rs` |
 | exit status of the scheduler programs | `Kernel/tests/scheduler.rs` |
 | library and program helpers | `Kernel/src/fs/tests.rs`, `userland` unit tests |
+| the manifest parser and the service manager | `Kernel/src/service.rs`, `service::tests` |
+| init as the supervisor, recovery, restart limits, orphans | `Kernel/tests/userland.rs`, `docs/phase9-service-lifecycle.md` |
 
 ## Known limitations
 

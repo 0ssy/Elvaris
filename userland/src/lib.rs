@@ -21,6 +21,14 @@
 
 use core::fmt::{self, Write};
 
+/// The service manifest parser and the service lifecycle policy of init.
+///
+/// The file is shared with the kernel (`Kernel/src/service.rs`), which tests
+/// it on the host, so the parser the tests exercise is the parser the
+/// machine uses.
+#[path = "../../Kernel/src/service.rs"]
+pub mod service;
+
 /// The number of a system call.
 pub mod sys {
     pub const WRITE: u64 = 1;
@@ -62,6 +70,7 @@ pub mod sys {
     pub const SYNC: u64 = 37;
     pub const MKFS: u64 = 38;
     pub const SETUID: u64 = 39;
+    pub const WAIT_STATUS: u64 = 40;
 }
 
 /// The error numbers of the kernel.
@@ -385,6 +394,17 @@ pub fn run(path: &str, arguments: &str) -> Result<i32> {
 /// Wait for a child. A pid of zero waits for any child.
 pub fn wait_pid(pid: u64) -> Result<i32> {
     Ok(syscall(sys::WAIT, pid, 0, 0, 0)? as i32)
+}
+
+/// Wait for a child and learn which child exited. A pid of zero waits for
+/// any child. Returns the pid of the child and its exit status, with the
+/// meaning of [`wait_pid`].
+pub fn wait_status(pid: u64) -> Result<(u64, i64)> {
+    let mut record = [0u8; 16];
+    syscall(sys::WAIT_STATUS, pid, record.as_mut_ptr() as u64, record.len() as u64, 0)?;
+    let child = u64::from_le_bytes(record[0..8].try_into().unwrap());
+    let status = i64::from_le_bytes(record[8..16].try_into().unwrap());
+    Ok((child, status))
 }
 
 /// Request the termination of a process. The process is stopped at its

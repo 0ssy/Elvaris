@@ -464,6 +464,11 @@ pub struct Process {
     pub wait_target: Option<ProcessId>,
     /// The matching child result is kept until the parent consumes it.
     pub wake_result: Option<(ProcessId, ExitStatus)>,
+    /// The user address of the record of `wait_status`, when the process
+    /// blocked in that call. The kernel writes the record there when the
+    /// process is resumed, so the record is written exactly once, for the
+    /// child that was reaped.
+    pub wait_status_buffer: Option<u64>,
     pub security: SecurityIdentity,
     pub state: ProcessState,
     pub status: ExitStatus,

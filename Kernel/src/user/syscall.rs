@@ -45,6 +45,7 @@
 //! | 12 | `reboot()` | stop the machine |
 //! | 13 | `format_number(value, buffer, length)` | render a number |
 //! | 14 | `wait(pid)` | wait for a child and return its exit status |
+//! | 40 | `wait_status(pid, buffer, length)` | wait for a child and write the pid and the exit status |
 //! | 15 | `get_pid()` | the process identifier |
 //! | 16 | `get_ppid()` | the identifier of the parent |
 //! | 17 | `getuid()` | the user id of the process |
@@ -135,6 +136,12 @@ pub const SYS_FORMAT_NUMBER: u64 = 13;
 
 /// The number of the `wait` system call.
 pub const SYS_WAIT: u64 = 14;
+
+/// The number of the Phase 9 `wait_status` system call.
+pub const SYS_WAIT_STATUS: u64 = abi::SYS_WAIT_STATUS;
+
+/// The size of the record `wait_status` writes: the pid and the status.
+pub const WAIT_STATUS_SIZE: u64 = 16;
 
 /// The number of the `get_pid` system call.
 pub const SYS_GET_PID: u64 = 15;
@@ -287,6 +294,7 @@ pub fn handle(frame: &mut InterruptFrame) {
         SYS_REBOOT => shutdown(frame),
         SYS_FORMAT_NUMBER => format_number(frame),
         SYS_WAIT => wait(frame),
+        SYS_WAIT_STATUS => wait_status(frame),
         SYS_GET_PID => get_pid(frame),
         SYS_GET_PPID => get_ppid(frame),
         SYS_GETUID => getuid(frame),
@@ -958,12 +966,7 @@ fn wait(frame: &mut InterruptFrame) {
 
     match crate::process::wait(pid) {
         Some((_pid, status)) => {
-            let code = match status {
-                ExitStatus::Exited(c) => c,
-                ExitStatus::Killed => failure(error::KILLED),
-                _ => crate::user::exec::ABNORMAL_EXIT_CODE,
-            };
-            frame.rax = code;
+            frame.rax = wait_code(status) as u64;
         }
         None => {
             let blocked = process::find(parent).is_some_and(|process| {
@@ -977,6 +980,114 @@ fn wait(frame: &mut InterruptFrame) {
             }
             frame.rax = if blocked { 0 } else { failure(error::NOT_FOUND) };
         }
+    }
+}
+
+/// The status `wait` and `wait_status` report for an exit status. A killed
+/// child reports `-KILLED`; a faulted or rejected child reports
+/// [`exec::ABNORMAL_EXIT_CODE`].
+pub fn wait_code(status: ExitStatus) -> i64 {
+    match status {
+        ExitStatus::Exited(code) => code as i64,
+        ExitStatus::Killed => -(error::KILLED as i64),
+        _ => crate::user::exec::ABNORMAL_EXIT_CODE as i64,
+    }
+}
+
+/// `wait_status(pid, buffer, length)`: wait for a child and report which
+/// child exited.
+///
+/// `pid` is the child to wait for, or zero (or -1) to wait for any child.
+/// On success the kernel writes a record of [`WAIT_STATUS_SIZE`] bytes to the
+/// buffer of the caller: the pid of the reaped child as a little-endian
+/// `u64`, then the exit status as a little-endian `i64` with the meaning of
+/// the result of `wait`. The result of the call is the pid of the child.
+///
+/// The buffer is checked before the caller blocks, so a bad pointer fails
+/// with `INVALID_ARGUMENT` and the caller does not wait. The record is
+/// written only when a child was reaped, never when the call blocks, so a
+/// failed call leaves the buffer unchanged.
+fn wait_status(frame: &mut InterruptFrame) {
+    let pid_arg = frame.rdi;
+    let buffer = frame.rsi;
+    let length = frame.rdx;
+    let pid = if pid_arg == u64::MAX || pid_arg == 0 {
+        None
+    } else {
+        Some(crate::process::process::ProcessId(pid_arg))
+    };
+
+    if length != WAIT_STATUS_SIZE {
+        frame.rax = failure(error::INVALID_ARGUMENT);
+        return;
+    }
+    if let Err(pointer_error) = pointer::validate_access(buffer, WAIT_STATUS_SIZE, true) {
+        report_pointer("wait_status", pointer_error);
+        frame.rax = failure(error::INVALID_ARGUMENT);
+        return;
+    }
+
+    let Some(parent) = process::current_process() else {
+        frame.rax = failure(error::NOT_FOUND);
+        return;
+    };
+    if let Some(target) = pid {
+        let Some(child) = process::find(target) else {
+            frame.rax = failure(error::NOT_FOUND);
+            return;
+        };
+        if child.parent != Some(parent) || target == parent {
+            frame.rax = failure(error::NOT_FOUND);
+            return;
+        }
+    } else if !process::inspect_all().iter().any(|child| child.parent == Some(parent.0)) {
+        frame.rax = failure(error::NOT_FOUND);
+        return;
+    }
+
+    // The record address is kept in the process while it is blocked: the
+    // wake path of the kernel writes the record when the child is reaped.
+    if !process::set_wait_status_buffer(parent, buffer) {
+        frame.rax = failure(error::NOT_FOUND);
+        return;
+    }
+    match crate::process::wait(pid) {
+        Some((child, status)) => {
+            process::clear_wait_status_buffer(parent);
+            // SAFETY: the record fits into the buffer whose pages were
+            // validated as mapped, user accessible and writable.
+            unsafe {
+                write_wait_record(buffer, child.0, wait_code(status));
+            }
+            frame.rax = child.0;
+        }
+        None => {
+            let blocked = process::find(parent).is_some_and(|process| {
+                process.state == process::ProcessState::Waiting
+                    && pid.is_none_or(|target| process.wait_target == Some(target))
+            });
+            if blocked {
+                unsafe {
+                    serial::write_str("Elvaris kernel: process: parent blocked in SYS_WAIT_STATUS\r\n");
+                }
+            } else {
+                process::clear_wait_status_buffer(parent);
+            }
+            frame.rax = if blocked { 0 } else { failure(error::NOT_FOUND) };
+        }
+    }
+}
+
+/// Write the record of `wait_status`: the pid and the status, little-endian.
+///
+/// # Safety
+/// The caller has validated the range of [`WAIT_STATUS_SIZE`] bytes at
+/// `address` as mapped, user accessible and writable.
+pub unsafe fn write_wait_record(address: u64, pid: u64, status: i64) {
+    unsafe {
+        let bytes = core::slice::from_raw_parts_mut(address as *mut u8, WAIT_STATUS_SIZE as usize);
+        bytes[0..8].copy_from_slice(&pid.to_le_bytes());
+        bytes[8..16].copy_from_slice(&status.to_le_bytes());
     }
 }
 

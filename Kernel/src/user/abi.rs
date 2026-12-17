@@ -18,7 +18,11 @@ pub const SYSCALL_VECTOR: u8 = 0x80;
 /// The first stable syscall number.
 pub const FIRST_SYSCALL: u64 = 1;
 /// The last currently assigned syscall number.
-pub const LAST_SYSCALL: u64 = 20;
+///
+/// The calls 1 to 20 are contiguous; calls 21 to 39 were assigned after
+/// them, and call 40 by the Phase 9 supervisor. No existing call was ever
+/// renumbered.
+pub const LAST_SYSCALL: u64 = 40;
 /// The syscall that reports this ABI's version record.
 pub const SYS_ABI_VERSION: u64 = 20;
 
@@ -41,6 +45,8 @@ pub const SYS_GET_PPID: u64 = 16;
 pub const SYS_GETUID: u64 = 17;
 pub const SYS_GETGID: u64 = 18;
 pub const SYS_SPAWN: u64 = 19;
+/// Phase 9: wait for any child and report which child exited.
+pub const SYS_WAIT_STATUS: u64 = 40;
 
 /// The fixed serialized size of an ABI version record.
 pub const VERSION_RECORD_SIZE: usize = 32;
@@ -101,6 +107,7 @@ pub const fn is_assigned_syscall(number: u64) -> bool {
             | SYS_GETGID
             | SYS_SPAWN
             | SYS_ABI_VERSION
+            | SYS_WAIT_STATUS
     )
 }
 
@@ -136,7 +143,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn syscall_numbers_are_unique_and_contiguous() {
+    fn syscall_numbers_are_unique_and_assigned() {
+        // The first block is contiguous from 1 to 20; call 40 was assigned
+        // later and did not renumber any existing call.
         let numbers = [
             SYS_WRITE,
             SYS_EXIT,
@@ -158,12 +167,23 @@ mod tests {
             SYS_GETGID,
             SYS_SPAWN,
             SYS_ABI_VERSION,
+            SYS_WAIT_STATUS,
         ];
-        for index in 0..numbers.len() {
+        for index in 0..20 {
             assert_eq!(numbers[index], (index + 1) as u64);
-            assert!(is_assigned_syscall(numbers[index]));
         }
-        assert_eq!(numbers.len() as u64, LAST_SYSCALL);
+        assert_eq!(numbers[20], 40);
+        for (index, number) in numbers.iter().enumerate() {
+            assert!(is_assigned_syscall(*number));
+            assert!(!numbers[..index].contains(number), "syscall {} is listed twice", number);
+        }
+        assert_eq!(*numbers.last().unwrap(), LAST_SYSCALL);
+        // The stable portion of the ABI lists the calls 1 to 20 and 40; the
+        // calls 21 to 39 are assigned by the kernel dispatch only.
+        assert!(!is_assigned_syscall(21) && !is_assigned_syscall(39));
+        assert!(!is_assigned_syscall(0));
+        assert!(!is_assigned_syscall(41));
+        assert!(!is_assigned_syscall(u64::MAX));
     }
 
     #[test]

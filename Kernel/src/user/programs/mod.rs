@@ -9,6 +9,8 @@
 //!
 //! | Path | Program |
 //! |------|---------|
+//! | `/bin/orphan-parent` | a parent that ends without waiting for its child |
+//! | `/bin/orphan-child` | the orphaned child of the orphan test |
 //! | `/bin/scheduler` | a scheduler and active-child wait test |
 //! | `/bin/scheduler-child` | the long-running child of the scheduler test |
 //! | `/bin/scheduler-fault` | a faulted-child wakeup and reap test |
@@ -20,6 +22,7 @@
 // The assembly programs below are kept for the scheduler tests. The
 // programs of the userland (the init program, the shell, the utilities) are
 // written in Rust and built by `build.rs`.
+pub mod orphan;
 pub mod scheduler;
 
 use crate::fs::{FileSystem, FsError, MemFs, OpenFlags, Permissions};
@@ -28,7 +31,9 @@ use crate::user::image;
 include!(concat!(env!("OUT_DIR"), "/programs.rs"));
 
 /// The path of every assembly program of the initial filesystem.
-pub const PATHS: [&str; 4] = [
+pub const PATHS: [&str; 6] = [
+    "/bin/orphan-parent",
+    "/bin/orphan-child",
     "/bin/scheduler",
     "/bin/scheduler-child",
     "/bin/scheduler-fault",
@@ -36,7 +41,9 @@ pub const PATHS: [&str; 4] = [
 ];
 
 /// The machine code of every assembly program of the initial filesystem.
-pub const PAYLOADS: [fn() -> &'static [u8]; 4] = [
+pub const PAYLOADS: [fn() -> &'static [u8]; 6] = [
+    orphan::parent_payload,
+    orphan::child_payload,
     scheduler::parent_payload,
     scheduler::child_payload,
     scheduler::fault_parent_payload,

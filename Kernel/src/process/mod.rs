@@ -25,6 +25,9 @@ pub use crate::process::process::{
 
 pub const MAX_PROCESSES: usize = 16;
 
+/// The process identifier of the first program of the machine (init).
+pub const INIT_PID: ProcessId = ProcessId(1);
+
 /// The table of the processes of the machine.
 pub struct ProcessTable {
     /// The processes, in the order they were created.
@@ -210,6 +213,7 @@ fn register_process(
         parent,
         wait_target: None,
         wake_result: None,
+        wait_status_buffer: None,
         security,
         state: ProcessState::Created,
         status: ExitStatus::Pending,
@@ -507,6 +511,31 @@ pub fn pending_wake_result(pid: ProcessId) -> Option<(ProcessId, ExitStatus)> {
     TABLE.lock().get(pid)?.wake_result
 }
 
+/// Remember the record address of a `wait_status` call of the process.
+pub fn set_wait_status_buffer(pid: ProcessId, address: u64) -> bool {
+    let mut table = TABLE.lock();
+    let Some(process) = table.get_mut(pid) else {
+        return false;
+    };
+    process.wait_status_buffer = Some(address);
+    true
+}
+
+/// Forget the record address of a `wait_status` call.
+pub fn clear_wait_status_buffer(pid: ProcessId) {
+    let mut table = TABLE.lock();
+    if let Some(process) = table.get_mut(pid) {
+        process.wait_status_buffer = None;
+    }
+}
+
+/// Take the record address of a `wait_status` call, so that it is written
+/// once.
+pub fn take_wait_status_buffer(pid: ProcessId) -> Option<u64> {
+    let mut table = TABLE.lock();
+    table.get_mut(pid).and_then(|process| process.wait_status_buffer.take())
+}
+
 /// Set the return register of a saved process context.
 pub fn set_execution_return_value(pid: ProcessId, value: u64) -> bool {
     let mut table = TABLE.lock();
@@ -623,9 +652,18 @@ pub fn finish(pid: ProcessId, status: ExitStatus) {
 
     let mut sched = scheduler::lock();
     sched.detach(pid);
+    // The children of the process that ended become orphans. They are given
+    // to init, which reaps them when they end, so that no finished process
+    // stays in the table unreaped. init itself has no parent to give its
+    // children to.
+    let guardian = if pid == INIT_PID || table.get(INIT_PID).is_none() {
+        None
+    } else {
+        Some(INIT_PID)
+    };
     for child in &mut table.processes {
         if child.parent == Some(pid) {
-            child.parent = None;
+            child.parent = guardian;
         }
     }
 
@@ -787,6 +825,11 @@ pub fn reap(pid: ProcessId) -> bool {
 /// Reap a process exactly once (idempotent). Returns true only on first successful reap.
 pub fn reap_once(pid: ProcessId) -> bool {
     reap(pid)
+}
+
+/// The identifiers of every process in the table, in table order.
+pub fn pids() -> alloc::vec::Vec<ProcessId> {
+    TABLE.lock().processes.iter().map(|process| process.id).collect()
 }
 
 /// The number of processes the table holds.
@@ -1729,6 +1772,40 @@ mod tests {
         assert_eq!(scheduler_blocked_count(), 0);
         assert_eq!(scheduler_runnable_count(), 0);
         assert_eq!(find(child).unwrap().parent, None);
+    }
+
+    #[test]
+    fn orphaned_children_are_given_to_init() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        clear_scheduler();
+        let init = register("init", None, 0);
+        let parent = register("parent", Some(init), 0);
+        let child = register("child", Some(parent), 0);
+        let grandchild = register("grandchild", Some(child), 0);
+        assert_eq!(init, INIT_PID);
+
+        // The children of a process that ends go to init.
+        finish(parent, ExitStatus::Exited(0));
+        assert_eq!(find(child).unwrap().parent, Some(INIT_PID));
+        assert_eq!(find(grandchild).unwrap().parent, Some(child));
+
+        // A child of the orphan that ends goes to init as well.
+        finish(child, ExitStatus::Exited(4));
+        assert_eq!(find(grandchild).unwrap().parent, Some(INIT_PID));
+
+        // A process is reaped once.
+        assert!(reap(child));
+        assert!(find(child).is_none());
+        assert!(!reap(child));
+
+        // init has no guardian for its own children.
+        finish(init, ExitStatus::Exited(0));
+        assert_eq!(find(grandchild).unwrap().parent, None);
+        finish(grandchild, ExitStatus::Exited(7));
+        assert!(reap(init));
+        assert!(reap(grandchild));
+        assert!(reap(parent));
+        assert!(find(init).is_none() && find(grandchild).is_none() && find(parent).is_none());
     }
 
     #[test]
