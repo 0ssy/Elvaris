@@ -69,6 +69,9 @@ pub mod packages;
 pub mod graphics;
 
 #[cfg(feature = "graphics")]
+pub mod font;
+
+#[cfg(feature = "graphics")]
 pub mod surface;
 
 #[cfg(feature = "graphics")]
@@ -100,4 +103,3 @@ pub mod embedded;
 
 #[cfg(feature = "packages")]
 pub mod compat;
-

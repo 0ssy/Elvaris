@@ -98,6 +98,8 @@ pub unsafe fn write_bytes(bytes: &[u8]) {
     for &b in bytes {
         unsafe { write_port(COM1_PORT, b) };
     }
+    #[cfg(feature = "graphics")]
+    crate::graphics::write_bytes(bytes);
 }
 
 /// Write a newline (CRLF) to COM1, matching the serial console convention.
@@ -106,6 +108,8 @@ pub unsafe fn write_newline() {
         write_port(COM1_PORT, b'\r');
         write_port(COM1_PORT, b'\n');
     }
+    #[cfg(feature = "graphics")]
+    crate::graphics::write_bytes(b"\r\n");
 }
 
 /// Write a string slice to COM1.

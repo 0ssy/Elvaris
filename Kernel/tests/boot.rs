@@ -42,4 +42,17 @@ fn boot_exits_with_success_code_and_markers() {
     );
 
     assert_boot_success(&output, REQUIRED_MARKERS);
+
+    // Graphics is optional. When the image enables it, require evidence that
+    // framebuffer detection, test-pattern rendering, and terminal setup all
+    // completed; a headless image remains a supported profile.
+    if output.stdout.contains("graphics: framebuffer detected") {
+        for marker in [
+            "graphics: test pattern rendered",
+            "graphics: terminal initialized",
+            "Elvaris kernel: graphics: initialized",
+        ] {
+            assert!(output.stdout.contains(marker), "missing graphics marker {marker:?}; {}", output.describe());
+        }
+    }
 }
