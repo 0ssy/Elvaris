@@ -287,13 +287,16 @@ fn a_failed_service_is_restarted_up_to_its_limit_and_reaches_terminal_failure() 
     assert_eq!(count(&second, "init: service bad: started (pid="), 1, "{}", second.describe());
     assert_eq!(count(&second, "init: service bad: restarted (pid="), 2, "{}", second.describe());
     assert_eq!(count(&second, "restarting ("), 2, "{}", second.describe());
+    // The init messages are ordered. The output of `hello` is not put in
+    // the sequence: the test driver sends `hello` as soon as the shell
+    // shows its prompt, and the shell may start before init has printed
+    // its last lines.
     ordered(
         &second,
         &[
             "init: service bad exited with status 1; restarting (1/2)",
             "init: service bad exited with status 1; restarting (2/2)",
             "init: recovery: service bad failed: restart limit of 2",
-            "Hello from the Elvaris userland!",
             "init: services settled: 2 registered, 0 running, 1 stopped, 1 failed",
         ],
     );
@@ -372,14 +375,242 @@ fn orphaned_children_are_given_to_init_and_reaped() {
     }
     assert_eq!(count(&output, "init: orphan pid="), 1, "{}", output.describe());
     assert_eq!(count(&output, "Elvaris kernel: process: reaped orphan"), 0, "{}", output.describe());
+    // The two messages of the userland programs race (the child writes
+    // after the parent); only the init messages are ordered.
     ordered(
         &output,
         &[
-            "orphan: parent ended without waiting",
-            "orphan: child running",
             "init: orphan pid=",
             "init: services settled:",
             "Elvaris kernel: process: resource baseline restored",
         ],
     );
+}
+
+
+// ---------------------------------------------------------------------------
+// Phase 10: the native command-line utilities.
+//
+// Every test sends short commands, then "exit" (the helper does it), and
+// checks for short markers: the serial console carries the diagnostics of
+// the kernel between the lines of the programs.
+// ---------------------------------------------------------------------------
+
+fn long_line(words: usize) -> String {
+    std::iter::repeat_n("w", words).collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn the_shell_runs_sequential_commands_and_reports_the_previous_status() {
+    let output = run_qemu_session(
+        image().as_path(),
+        &[
+            "echo one; echo two; false; echo status $?",
+            "nosuchcommand; echo $?",
+            "hello; echo $?",
+            "echo a; pwd; echo b",
+        ],
+    )
+    .expect("failed to launch QEMU");
+    assert_boot_success(&output, &["Elvaris shell. Type help for the commands."]);
+    for marker in [
+        "one\r\ntwo\r\n",
+        "status 1",
+        "sh: nosuchcommand: command not found",
+        "127",
+        "Hello from the Elvaris userland!",
+    ] {
+        assert!(output.stdout.contains(marker), "missing {:?}; {}", marker, output.describe());
+    }
+    // The status of a program is reported and the status of the next
+    // command sees it.
+    assert!(output.stdout.contains("exit status: 0"), "{}", output.describe());
+    assert!(output.stdout.contains("b\r\n"), "{}", output.describe());
+    for marker in BASELINE_MARKERS {
+        assert!(output.stdout.contains(marker), "missing {:?}; {}", marker, output.describe());
+    }
+}
+
+#[test]
+fn redirection_writes_appends_and_reads_files() {
+    let output = run_qemu_session(
+        image().as_path(),
+        &[
+            "echo hello > /tmp/a; cat /tmp/a",
+            "echo more >> /tmp/a; cat /tmp/a",
+            "cat < /tmp/a",
+            "cat /nope > /tmp/b; echo $?",
+            "echo hi > /nope/x; echo $?",
+            "cat /tmp/b; echo $?",
+        ],
+    )
+    .expect("failed to launch QEMU");
+    assert_boot_success(&output, &["Elvaris shell. Type help for the commands."]);
+    for marker in [
+        "hello\r\nmore",
+        "cat: /nope: no such file or directory",
+        "sh: /nope/x: no such file or directory",
+    ] {
+        assert!(output.stdout.contains(marker), "missing {:?}; {}", marker, output.describe());
+    }
+    // `cat < /tmp/a` reads the file: the two lines appear again after it.
+    assert!(count(&output, "hello\r\nmore") >= 2, "{}", output.describe());
+    // The failed redirections end with status 1, and the empty file that
+    // `cat /nope > /tmp/b` created reads as nothing with status 0.
+    assert!(count(&output, "exit status: 1") >= 1, "{}", output.describe());
+    // The redirection of the built-in fails with status 1: `echo $?` prints 1.
+    assert!(count(&output, "sh: /nope/x: no such file or directory") == 1, "{}", output.describe());
+    assert!(output.stdout.contains("no such file or directory\r\n1") || output.stdout.contains("no such file or directory\n1"), "{}", output.describe());
+    for marker in BASELINE_MARKERS {
+        assert!(output.stdout.contains(marker), "missing {:?}; {}", marker, output.describe());
+    }
+}
+
+#[test]
+fn each_utility_launches_and_returns_its_exit_status() {
+    let output = run_qemu_session(
+        image().as_path(),
+        &[
+            "ls /bin",
+            "ps",
+            "mem",
+            "dmesg -n 100",
+            "pwd",
+            "true; echo $?",
+            "false; echo $?",
+            "cat /etc/services",
+            "cp /etc/services /tmp/s; cat /tmp/s",
+            "mv /tmp/s /tmp/t; ls /tmp",
+            "chmod 6 /tmp/t; ls -l /tmp",
+            "touch /tmp/u; rm /tmp/u /tmp/t; ls /tmp",
+            "mkdir /tmp/d; rm /tmp/d; ls /tmp",
+            "echo alive",
+        ],
+    )
+    .expect("failed to launch QEMU");
+    assert_boot_success(&output, &["Elvaris shell. Type help for the commands."]);
+    for marker in [
+        " PID PPID    UID STATE     NAME",
+        "memory: ",
+        "# Elvaris service policy v1",
+        "exit status: 0",
+        "sh> chmod 6 /tmp/t; ls -l /tmp",
+        "alive",
+        "Elvaris kernel: process: resource baseline restored",
+        "Elvaris kernel: process: resource baseline restored",
+    ] {
+        assert!(output.stdout.contains(marker), "missing {:?}; {}", marker, output.describe());
+    }
+    // Every program of the sequence is waited for and reaped exactly once.
+    let reaped = count(&output, "child reaped exactly once");
+    assert!(reaped >= 15, "only {reaped} children were reaped; {}", output.describe());
+    assert_eq!(count(&output, "child exited"), reaped, "{}", output.describe());
+}
+
+#[test]
+fn the_shell_reports_misuse_with_status_2() {
+    let output = run_qemu_session(
+        image().as_path(),
+        &[
+            "mkdir",
+            "rm -x /tmp/a",
+            "chmod 9 /tmp/a",
+            "chown x /tmp/a",
+            "cp a",
+            "mv a",
+            "dmesg x",
+            "dmesg -n 0",
+            "mount a b",
+            "umount a b",
+            "mkfs x",
+            "ls -z",
+            "cat /nope",
+            "echo alive",
+        ],
+    )
+    .expect("failed to launch QEMU");
+    assert_boot_success(&output, &["Elvaris shell. Type help for the commands."]);
+    for marker in [
+        "mkdir: usage: mkdir [-p] directory...",
+        "rm: unknown option",
+        "chmod: 9: not a mode from 0 to 7 in octal",
+        "chown: x: not an owner uid or uid:gid",
+        "cp: usage: cp source destination",
+        "mv: usage: mv source destination",
+        "dmesg: usage: dmesg [-n count]",
+        "mount: usage: mount [path]",
+        "umount: usage: umount [path]",
+        "mkfs: usage: mkfs",
+        "ls: unknown option",
+        "cat: /nope: no such file or directory",
+        "alive",
+    ] {
+        assert!(output.stdout.contains(marker), "missing {:?}; {}", marker, output.describe());
+    }
+    assert!(count(&output, "exit status: 2") >= 11, "{}", output.describe());
+    assert!(count(&output, "exit status: 1") >= 1, "{}", output.describe());
+    for marker in BASELINE_MARKERS {
+        assert!(output.stdout.contains(marker), "missing {:?}; {}", marker, output.describe());
+    }
+}
+
+#[test]
+fn a_long_line_and_too_many_words_are_rejected_without_running_anything() {
+    let output = run_qemu_session(
+        image().as_path(),
+        &[
+            &format!("echo {}", "x".repeat(300)),
+            &long_line(40),
+            "echo 'not closed",
+            "ls /nope2; echo alive",
+        ],
+    )
+    .expect("failed to launch QEMU");
+    assert_boot_success(&output, &["Elvaris shell. Type help for the commands."]);
+    for marker in [
+        "sh: the line is longer than 256 bytes; it was discarded",
+        "sh: a command has more than 32 words",
+        "sh: the quote is not closed",
+        "alive",
+    ] {
+        assert!(output.stdout.contains(marker), "missing {:?}; {}", marker, output.describe());
+    }
+    // Only `ls /nope2` reaches a program: the discarded line and the
+    // rejected commands never start anything.
+    assert_eq!(count(&output, "Elvaris kernel: process: spawned: /bin/ls"), 1, "a discarded line is never run; {}", output.describe());
+    assert!(output.stdout.contains("ls: /nope2: no such file or directory"), "{}", output.describe());
+    for marker in BASELINE_MARKERS {
+        assert!(output.stdout.contains(marker), "missing {:?}; {}", marker, output.describe());
+    }
+}
+
+#[test]
+fn permissions_are_enforced_and_directories_are_checked() {
+    let output = run_qemu_session(
+        image().as_path(),
+        &[
+            "echo ok > /tmp/w; chmod 0 /tmp/w; cat /tmp/w; echo $?",
+            "chmod 4 /tmp/w; echo x >> /tmp/w; echo $?",
+            "mkdir /tmp/dir; cat /tmp/dir; echo $?",
+            "cat /etc/services > /tmp/dir; echo $?",
+            "echo alive",
+        ],
+    )
+    .expect("failed to launch QEMU");
+    assert_boot_success(&output, &["Elvaris shell. Type help for the commands."]);
+    for marker in [
+        "cat: /tmp/w: permission denied",
+        "sh: /tmp/w: permission denied",
+        "cat: /tmp/dir: is a directory",
+        "alive",
+    ] {
+        assert!(output.stdout.contains(marker), "missing {:?}; {}", marker, output.describe());
+    }
+    // Two programs fail with status 1 (the two `cat`s); the two redirections
+    // of a built-in print `1` through `echo $?`.
+    assert!(count(&output, "exit status: 1") >= 2, "{}", output.describe());
+    assert!(count(&output, "sh: /tmp/dir: is a directory") == 1, "{}", output.describe());
+    for marker in BASELINE_MARKERS {
+        assert!(output.stdout.contains(marker), "missing {:?}; {}", marker, output.describe());
+    }
 }

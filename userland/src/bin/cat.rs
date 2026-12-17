@@ -1,17 +1,22 @@
 //! `cat`: write the content of the files to the standard output.
 //!
 //! Usage: `cat [file...]`. A file that cannot be read is reported on the
-//! standard error and the other files are still read.
+//! standard error and the other files are still read. Without a file the
+//! standard input is copied to the standard output.
 
 #![no_std]
 #![no_main]
 
-use userland::{eprintln, STDOUT, errno, flags, normalize};
+use userland::{STDOUT, eprintln, errno, fail, flags, normalize};
 
 fn user_main(arguments: &[&str]) -> i32 {
     if arguments.is_empty() {
-        eprintln!("cat: usage: cat file...");
-        return 2;
+        // Without a file, the standard input is copied to the standard
+        // output; with a redirection this reads the file.
+        return match userland::copy_between(userland::STDIN, STDOUT) {
+            Ok(_) => 0,
+            Err(error) => fail!("cat", "the standard input", error),
+        };
     }
     let mut status = 0;
     for argument in arguments {

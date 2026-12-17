@@ -71,6 +71,7 @@
 //! | 37 | `sync()` | write the files back to their medium |
 //! | 38 | `mkfs()` | format the data disk |
 //! | 39 | `setuid(uid, gid)` | give the process another identity |
+//! | 41 | `spawn_stdio(path, path_length, arguments, arguments_length, record)` | start a child whose descriptors 0, 1 and 2 are the files of `record` (`u64::MAX` keeps the console) |
 //!
 //! # The result
 //!
@@ -139,6 +140,12 @@ pub const SYS_WAIT: u64 = 14;
 
 /// The number of the Phase 9 `wait_status` system call.
 pub const SYS_WAIT_STATUS: u64 = abi::SYS_WAIT_STATUS;
+
+/// The number of the `spawn_stdio` system call.
+pub const SYS_SPAWN_STDIO: u64 = abi::SYS_SPAWN_STDIO;
+
+/// The size of the record of `spawn_stdio`: three little-endian `u64`.
+pub const STDIO_RECORD_SIZE: u64 = 24;
 
 /// The size of the record `wait_status` writes: the pid and the status.
 pub const WAIT_STATUS_SIZE: u64 = 16;
@@ -295,6 +302,7 @@ pub fn handle(frame: &mut InterruptFrame) {
         SYS_FORMAT_NUMBER => format_number(frame),
         SYS_WAIT => wait(frame),
         SYS_WAIT_STATUS => wait_status(frame),
+        SYS_SPAWN_STDIO => spawn_stdio(frame),
         SYS_GET_PID => get_pid(frame),
         SYS_GET_PPID => get_ppid(frame),
         SYS_GETUID => getuid(frame),
@@ -459,7 +467,11 @@ fn open(frame: &mut InterruptFrame) {
 
 /// `read(fd, buffer, length)`: read a line of the console or read a file.
 ///
-/// Returns the number of bytes read.
+/// Returns the number of bytes read. A line of the console that is longer
+/// than the buffer is discarded as a whole; the call then returns
+/// `length + 1`, which no line that fits can produce, and the caller must
+/// not use the buffer. This is how a program tells a line it lost from a
+/// line it read (Phase 10).
 fn read(frame: &mut InterruptFrame) {
     let fd = frame.rdi;
     let buffer = frame.rsi;
@@ -484,6 +496,7 @@ fn read(frame: &mut InterruptFrame) {
         // kernel may write the line into it.
         let bytes = unsafe { core::slice::from_raw_parts_mut(buffer as *mut u8, length as usize) };
         frame.rax = match Console::read_line(bytes) {
+            // An overlong line was discarded: `length + 1` is reported.
             Some(count) => count as u64,
             None => failure(error::IO),
         };
@@ -837,45 +850,164 @@ fn spawn(frame: &mut InterruptFrame) {
         frame.rax = failure(error::UNSUPPORTED);
         return;
     }
+    frame.rax = match start_child(parent, &path, &arguments, [None, None, None]) {
+        Ok(child) => child.0,
+        Err(code) => failure(code),
+    };
+}
 
-    let prepared = match storage::with_filesystem(|fs| exec::prepare(fs, &path, &arguments)) {
+/// The descriptor of `spawn_stdio` that keeps the console.
+pub const KEEP_CONSOLE: u64 = u64::MAX;
+
+/// `spawn_stdio(path, path_len, arguments, args_len, descriptors)`: start a
+/// child whose standard descriptors 0, 1 and 2 are the descriptors
+/// `descriptors[0..3]` of the caller, or the console when a value is
+/// [`KEEP_CONSOLE`]. `descriptors` is a user range of [`STDIO_RECORD_SIZE`]
+/// bytes holding three little-endian `u64`; it is passed in `r8`.
+///
+/// The descriptors are checked before the child exists: a descriptor the
+/// caller does not hold is `BAD_FILE_DESCRIPTOR`, and a bad pointer or
+/// length is `INVALID_ARGUMENT`. The child gets its own handles of the same
+/// open files, so it shares the position of the file with the caller.
+fn spawn_stdio(frame: &mut InterruptFrame) {
+    let path = match read_text(frame.rdi, frame.rsi) {
+        Ok(path) => path,
+        Err(code) => {
+            frame.rax = failure(code);
+            return;
+        }
+    };
+    let arguments = match read_text(frame.rdx, frame.rcx) {
+        Ok(arguments) => arguments,
+        Err(code) => {
+            frame.rax = failure(code);
+            return;
+        }
+    };
+    let record_address = frame.r8;
+    if let Err(pointer_error) = pointer::validate_access(record_address, STDIO_RECORD_SIZE, false) {
+        report_pointer("spawn_stdio", pointer_error);
+        frame.rax = failure(error::INVALID_ARGUMENT);
+        return;
+    }
+    // SAFETY: the range is mapped and readable from user mode.
+    let record = unsafe {
+        core::slice::from_raw_parts(record_address as *const u8, STDIO_RECORD_SIZE as usize)
+    };
+    let Some(parent) = process::current_process() else {
+        frame.rax = failure(error::UNSUPPORTED);
+        return;
+    };
+    if !process::has_execution_context(parent) {
+        frame.rax = failure(error::UNSUPPORTED);
+        return;
+    }
+    let mut standard = [None, None, None];
+    for (index, value) in record.chunks_exact(8).enumerate() {
+        let requested = u64::from_le_bytes(value.try_into().unwrap_or([0; 8]));
+        if requested == KEEP_CONSOLE {
+            continue;
+        }
+        match process::fd_slot(parent, requested) {
+            Some(slot) => standard[index] = Some(slot),
+            None => {
+                frame.rax = failure(error::BAD_FILE_DESCRIPTOR);
+                return;
+            }
+        }
+    }
+    frame.rax = match start_child(parent, &path, &arguments, standard) {
+        Ok(child) => child.0,
+        Err(code) => failure(code),
+    };
+}
+
+/// Load `path` with the arguments, create the child of `parent` and make it
+/// runnable. `standard` replaces the console descriptors 0, 1 and 2 of the
+/// child; a file descriptor of the parent is shared with the child.
+fn start_child(
+    parent: crate::process::process::ProcessId,
+    path: &str,
+    arguments: &str,
+    standard: [Option<crate::process::process::FdSlot>; 3],
+) -> Result<crate::process::process::ProcessId, u64> {
+    let prepared = match storage::with_filesystem(|fs| exec::prepare(fs, path, arguments)) {
         Ok(Ok(program)) => program,
         Ok(Err(load_error)) => {
             report_load_error("spawn", load_error);
-            frame.rax = failure(load_error_code(load_error));
-            return;
+            return Err(load_error_code(load_error));
         }
-        Err(fs_error) => {
-            frame.rax = failure(fs_error_code(fs_error));
-            return;
+        Err(fs_error) => return Err(fs_error_code(fs_error)),
+    };
+    // Duplicate the file handles of the parent before the child exists, so
+    // a failure leaves the filesystem unchanged.
+    let mut duplicated: [Option<FileHandle>; 3] = [None, None, None];
+    for (index, slot) in standard.iter().enumerate() {
+        let Some(crate::process::process::FdSlot::File(handle)) = slot else {
+            continue;
+        };
+        let source = FileHandle(*handle);
+        match storage::with_filesystem(|fs| fs.duplicate(source)) {
+            Ok(Ok(handle)) => duplicated[index] = Some(handle),
+            Ok(Err(fs_error)) => {
+                close_duplicates(&mut duplicated);
+                return Err(fs_error_code(fs_error));
+            }
+            Err(_) => {
+                close_duplicates(&mut duplicated);
+                return Err(error::NOT_MOUNTED);
+            }
         }
+    }
+    let Some(child) = process::register(path, Some(parent), 0) else {
+        close_duplicates(&mut duplicated);
+        return Err(error::NO_MEMORY);
     };
-    let Some(child) = process::register(&path, Some(parent), 0) else {
-        frame.rax = failure(error::NO_MEMORY);
-        return;
-    };
+    for index in 0..3 {
+        let (slot, handle) = match duplicated[index] {
+            Some(handle) => (crate::process::process::FdSlot::File(handle.raw()), Some(handle.raw())),
+            None => match standard[index] {
+                Some(crate::process::process::FdSlot::Console) => (crate::process::process::FdSlot::Console, None),
+                _ => continue,
+            },
+        };
+        if process::set_fd(child, index as u64, slot, handle).is_err() {
+            close_duplicates(&mut duplicated);
+            process::finish(child, ExitStatus::Pending);
+            process::reap(child);
+            return Err(error::INVALID_ARGUMENT);
+        }
+        duplicated[index] = None;
+    }
     if let Err(load_error) = exec::prepare_process(child, &prepared) {
         report_load_error("spawn", load_error);
         process::finish(child, ExitStatus::Pending);
         process::reap(child);
-        frame.rax = failure(load_error_code(load_error));
-        return;
+        return Err(load_error_code(load_error));
     }
     if !process::transition(child, process::ProcessState::Runnable) {
         process::finish(child, ExitStatus::Pending);
         process::reap(child);
-        frame.rax = failure(error::NO_MEMORY);
-        return;
+        return Err(error::NO_MEMORY);
     }
 
     unsafe {
         serial::write_str("Elvaris kernel: process: spawned: ");
-        serial::write_str(&path);
+        serial::write_str(path);
         serial::write_str(" pid=");
         serial::write_fmt(core::format_args!("{}", child.0));
         serial::write_newline();
     }
-    frame.rax = child.0;
+    Ok(child)
+}
+
+/// Close the handles of a failed `start_child`, and forget them.
+fn close_duplicates(duplicated: &mut [Option<FileHandle>; 3]) {
+    for handle in duplicated.iter_mut() {
+        if let Some(handle) = handle.take() {
+            close_untracked_handle(handle);
+        }
+    }
 }
 
 fn spawn_and_wait(
@@ -1571,23 +1703,8 @@ fn dup(frame: &mut InterruptFrame) {
         return;
     };
     let result = match slot {
-        crate::process::process::FdSlot::Console => {
-            let new_fd = fd.checked_add(1).filter(|fd| *fd < MAX_FDS as u64);
-            match new_fd {
-                Some(new_fd) => process::set_fd(
-                    pid,
-                    new_fd,
-                    crate::process::process::FdSlot::Console,
-                    None,
-                )
-                .map(|change| {
-                    close_released(&change);
-                    new_fd
-                })
-                .map_err(|_| error::TOO_MANY_OPEN_FILES),
-                None => Err(error::TOO_MANY_OPEN_FILES),
-            }
-        }
+        crate::process::process::FdSlot::Console => process::install_console_fd(pid)
+            .map_err(|_| error::TOO_MANY_OPEN_FILES),
         crate::process::process::FdSlot::File(handle) => {
             let duplicated = match storage::with_filesystem(|fs| {
                 fs.duplicate(FileHandle(handle))
@@ -1934,6 +2051,10 @@ fn setuid(frame: &mut InterruptFrame) {
         frame.rax = failure(error::PERMISSION_DENIED);
         return;
     }
+    if uid > u32::MAX as u64 || gid > u32::MAX as u64 {
+        frame.rax = failure(error::INVALID_ARGUMENT);
+        return;
+    }
     if !process::set_identity(pid, uid, gid) {
         frame.rax = failure(error::NOT_FOUND);
         return;
@@ -1957,6 +2078,9 @@ fn permissions_of(mode: u64) -> crate::fs::Permissions {
         read: mode & 1 != 0,
         write: mode & 2 != 0,
         execute: mode & 4 != 0,
+        world_read: false,
+        world_write: false,
+        world_execute: false,
     }
 }
 
@@ -2012,7 +2136,7 @@ fn fs_error_code(error: FsError) -> u64 {
         FsError::IoError => error::IO,
         FsError::AlreadyExists => error::ALREADY_EXISTS,
         FsError::NotADirectory => error::NOT_A_DIRECTORY,
-        FsError::IsADirectory => error::INVALID_ARGUMENT,
+        FsError::IsADirectory => error::IS_A_DIRECTORY,
         FsError::NotEmpty => error::NOT_EMPTY,
         FsError::TooManyOpenFiles => error::TOO_MANY_OPEN_FILES,
         FsError::InvalidArgument => error::INVALID_ARGUMENT,

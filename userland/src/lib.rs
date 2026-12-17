@@ -29,6 +29,24 @@ use core::fmt::{self, Write};
 #[path = "../../Kernel/src/service.rs"]
 pub mod service;
 
+/// The parser of the command line of the shell.
+///
+/// The file is shared with the kernel (`Kernel/src/shell.rs`), which tests
+/// it on the host, so the parser the tests exercise is the parser the
+/// machine uses.
+#[path = "../../Kernel/src/shell.rs"]
+pub mod shell;
+
+/// The option parsing and argument checks of the programs.
+///
+/// The file is shared with the kernel (`Kernel/src/commands.rs`), which
+/// tests it on the host.
+#[path = "../../Kernel/src/commands.rs"]
+pub mod commands;
+
+/// Parse a number written in decimal.
+pub use commands::{parse_number, parse_octal};
+
 /// The number of a system call.
 pub mod sys {
     pub const WRITE: u64 = 1;
@@ -71,6 +89,7 @@ pub mod sys {
     pub const MKFS: u64 = 38;
     pub const SETUID: u64 = 39;
     pub const WAIT_STATUS: u64 = 40;
+    pub const SPAWN_STDIO: u64 = 41;
 }
 
 /// The error numbers of the kernel.
@@ -196,12 +215,51 @@ impl Write for Out {
     }
 }
 
+/// A line of text that a macro writes with one system call, so that the
+/// output of a program does not interleave with the output of the kernel.
+pub struct Line {
+    fd: u64,
+    bytes: [u8; 512],
+    length: usize,
+}
+
+impl Line {
+    pub const fn new(fd: u64) -> Self {
+        Line { fd, bytes: [0; 512], length: 0 }
+    }
+
+    /// The text of the line (up to the newline that `println!` added).
+    pub fn text(&self) -> &[u8] {
+        &self.bytes[..self.length]
+    }
+
+    /// Write the line with one call and forget it.
+    pub fn flush(&mut self) {
+        let _ = write(self.fd, &self.bytes[..self.length]);
+        self.length = 0;
+    }
+}
+
+impl fmt::Write for Line {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let end = self.length + text.len();
+        if end > self.bytes.len() {
+            return Err(fmt::Error);
+        }
+        self.bytes[self.length..end].copy_from_slice(text.as_bytes());
+        self.length = end;
+        Ok(())
+    }
+}
+
 /// Write to the standard output.
 #[macro_export]
 macro_rules! print {
     ($($argument:tt)*) => {
         {
-            let _ = core::fmt::Write::write_fmt(&mut $crate::Out { fd: $crate::STDOUT }, format_args!($($argument)*));
+            let mut line = $crate::Line::new($crate::STDOUT);
+            let _ = core::fmt::Write::write_fmt(&mut line, format_args!($($argument)*));
+            line.flush();
         }
     };
 }
@@ -212,8 +270,10 @@ macro_rules! println {
     () => { $crate::print!("\n") };
     ($($argument:tt)*) => {
         {
-            let _ = core::fmt::Write::write_fmt(&mut $crate::Out { fd: $crate::STDOUT }, format_args!($($argument)*));
-            let _ = core::fmt::Write::write_fmt(&mut $crate::Out { fd: $crate::STDOUT }, format_args!("\n"));
+            let mut line = $crate::Line::new($crate::STDOUT);
+            let _ = core::fmt::Write::write_fmt(&mut line, format_args!($($argument)*));
+            let _ = core::fmt::Write::write_str(&mut line, "\n");
+            line.flush();
         }
     };
 }
@@ -221,11 +281,25 @@ macro_rules! println {
 /// Write to the standard error.
 #[macro_export]
 macro_rules! eprintln {
-    () => { $crate::print!("") };
+    () => { $crate::eprint!("\n") };
     ($($argument:tt)*) => {
         {
-            let _ = core::fmt::Write::write_fmt(&mut $crate::Out { fd: $crate::STDERR }, format_args!($($argument)*));
-            let _ = core::fmt::Write::write_fmt(&mut $crate::Out { fd: $crate::STDERR }, format_args!("\n"));
+            let mut line = $crate::Line::new($crate::STDERR);
+            let _ = core::fmt::Write::write_fmt(&mut line, format_args!($($argument)*));
+            let _ = core::fmt::Write::write_str(&mut line, "\n");
+            line.flush();
+        }
+    };
+}
+
+/// Write to the standard error without a newline.
+#[macro_export]
+macro_rules! eprint {
+    ($($argument:tt)*) => {
+        {
+            let mut line = $crate::Line::new($crate::STDERR);
+            let _ = core::fmt::Write::write_fmt(&mut line, format_args!($($argument)*));
+            line.flush();
         }
     };
 }
@@ -383,6 +457,34 @@ pub fn getgid() -> u64 {
 /// child gets the arguments in the order of `arguments`.
 pub fn spawn(path: &str, arguments: &str) -> Result<u64> {
     syscall(sys::SPAWN, path.as_ptr() as u64, path.len() as u64, arguments.as_ptr() as u64, arguments.len() as u64)
+}
+
+/// The descriptor of [`spawn_stdio`] that keeps the console.
+pub const KEEP_CONSOLE: u64 = u64::MAX;
+
+/// Start a program whose standard descriptors 0, 1 and 2 are `standard`
+/// (or the console for [`KEEP_CONSOLE`]), and return the process
+/// identifier of the child. The descriptors are the descriptors of the
+/// caller; the child gets its own handles of the same files.
+pub fn spawn_stdio(path: &str, arguments: &str, standard: [u64; 3]) -> Result<u64> {
+    let mut record = [0u8; 24];
+    for (index, value) in standard.iter().enumerate() {
+        record[index * 8..index * 8 + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    let result: u64;
+    unsafe {
+        core::arch::asm!(
+            "int 0x80",
+            inlateout("rax") sys::SPAWN_STDIO => result,
+            in("rdi") path.as_ptr(),
+            in("rsi") path.len(),
+            in("rdx") arguments.as_ptr(),
+            in("rcx") arguments.len(),
+            in("r8") record.as_ptr(),
+            options(nostack)
+        );
+    }
+    decode(result)
 }
 
 /// Start a program, wait for it and return its exit code.
@@ -706,36 +808,6 @@ pub fn copy_between(from: u64, to: u64) -> Result<u64> {
         total += count as u64;
     }
     Ok(total)
-}
-
-/// Parse a number written in decimal.
-pub fn parse_number(text: &str) -> Option<u64> {
-    if text.is_empty() {
-        return None;
-    }
-    let mut value = 0u64;
-    for byte in text.bytes() {
-        if !byte.is_ascii_digit() {
-            return None;
-        }
-        value = value.checked_mul(10)?.checked_add((byte - b'0') as u64)?;
-    }
-    Some(value)
-}
-
-/// Parse a number written in octal, as `chmod` takes it.
-pub fn parse_octal(text: &str) -> Option<u64> {
-    if text.is_empty() {
-        return None;
-    }
-    let mut value = 0u64;
-    for byte in text.bytes() {
-        if !(b'0'..=b'7').contains(&byte) {
-            return None;
-        }
-        value = value.checked_mul(8)?.checked_add((byte - b'0') as u64)?;
-    }
-    Some(value)
 }
 
 /// Copy a file. Returns the number of bytes copied.

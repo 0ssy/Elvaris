@@ -6,37 +6,33 @@
 #![no_std]
 #![no_main]
 
+use userland::commands::{CommandError, EXIT_USAGE, parse_remove};
 use userland::{PathText, eprintln, errno, normalize, stat};
 
 fn user_main(arguments: &[&str]) -> i32 {
-    let mut force = false;
-    let mut recursive = false;
-    let mut names: [&str; 16] = [""; 16];
-    let mut count = 0;
-    for argument in arguments {
-        match *argument {
-            "-f" => force = true,
-            "-r" | "-R" => recursive = true,
-            other => {
-                if count < names.len() {
-                    names[count] = other;
-                    count += 1;
-                }
-            }
-        }
-    }
-    if count == 0 {
-        eprintln!("rm: usage: rm path...");
-        return 2;
-    }
+    let options = match parse_remove(arguments) {
+        Ok(options) => options,
+        Err(error) => return usage(error, "rm [-f] [-r] path..."),
+    };
     let mut status = 0;
-    for name in &names[..count] {
-        if let Err(error) = remove(name, recursive, force) {
+    for name in options.names.as_slice() {
+        if let Err(error) = remove(name, options.recursive, options.force) {
             eprintln!("rm: {}: {}", name, errno::text(error));
             status = 1;
         }
     }
     status
+}
+
+/// Report a rejected command line: the usage text for a wrong number of
+/// arguments, the reason otherwise. Always ends with status 2.
+fn usage(error: CommandError, text: &str) -> i32 {
+    if error == CommandError::Usage {
+        eprintln!("rm: usage: {}", text);
+    } else {
+        eprintln!("rm: {}", error.description());
+    }
+    EXIT_USAGE
 }
 
 fn remove(name: &str, recursive: bool, force: bool) -> Result<(), u64> {

@@ -367,6 +367,21 @@ pub fn fd_slot(pid: ProcessId, fd: u64) -> Option<crate::process::process::FdSlo
     TABLE.lock().get(pid).and_then(|process| process.fds.get(fd))
 }
 
+/// Give a process a console descriptor in the lowest free slot (0 when the
+/// table is empty) and return the descriptor. `dup` of a console descriptor
+/// uses it: the duplicated descriptor must not replace an existing one.
+pub fn install_console_fd(pid: ProcessId) -> Result<u64, FdError> {
+    let mut table = TABLE.lock();
+    let process = table.get_mut(pid).ok_or(FdError::ProcessNotFound)?;
+    for fd in 0..MAX_FDS {
+        if matches!(process.fds.get(fd as u64), None) {
+            process.fds.set(fd, crate::process::process::FdSlot::Console);
+            return Ok(fd as u64);
+        }
+    }
+    Err(FdError::HandleLimit)
+}
+
 /// Give a handle of the filesystem a free descriptor of a process.
 pub fn install_fd(pid: ProcessId, handle: u32) -> Result<u64, FdError> {
     let mut table = TABLE.lock();

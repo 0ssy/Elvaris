@@ -7,28 +7,24 @@
 #![no_std]
 #![no_main]
 
+use userland::commands::{EXIT_USAGE, parse_ls};
 use userland::{PathText, eprintln, cwd, errno, normalize, print, println, stat};
 
 fn user_main(arguments: &[&str]) -> i32 {
-    let mut long = false;
-    let mut paths = 0;
-    for argument in arguments {
-        if *argument == "-l" {
-            long = true;
-        } else if argument.starts_with('-') && argument.len() > 1 {
-            eprintln!("ls: unknown option: {}", argument);
-            return 2;
-        } else {
-            paths += 1;
+    let options = match parse_ls(arguments) {
+        Ok(options) => options,
+        Err(error) => {
+            if error == userland::commands::CommandError::Usage {
+                eprintln!("ls: usage: ls [-l] [path...]");
+            } else {
+                eprintln!("ls: {}", error.description());
+            }
+            return EXIT_USAGE;
         }
-    }
+    };
+    let paths: &[&str] = if options.paths.is_empty() { &[""] } else { options.paths.as_slice() };
     let mut status = 0;
-    let targets: &[&str] = if paths == 0 { &[""] } else { arguments };
-    let mut listed = 0;
-    for argument in targets {
-        if argument.starts_with('-') && argument.len() > 1 && paths > 0 {
-            continue;
-        }
+    for argument in paths {
         let path = if argument.is_empty() {
             PathText::from(cwd())
         } else {
@@ -41,15 +37,11 @@ fn user_main(arguments: &[&str]) -> i32 {
                 }
             }
         };
-        match list(path.as_str(), long) {
-            Ok(count) => listed += count,
-            Err(error) => {
-                eprintln!("ls: {}: {}", argument, errno::text(error));
-                status = 1;
-            }
+        if let Err(error) = list(path.as_str(), options.long) {
+            eprintln!("ls: {}: {}", argument, errno::text(error));
+            status = 1;
         }
     }
-    let _ = listed;
     status
 }
 

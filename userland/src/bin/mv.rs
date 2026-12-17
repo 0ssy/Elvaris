@@ -6,12 +6,13 @@
 #![no_std]
 #![no_main]
 
+use userland::commands::{EXIT_USAGE, expect_count};
 use userland::{PathText, eprintln, errno, normalize, stat};
 
 fn user_main(arguments: &[&str]) -> i32 {
-    if arguments.len() != 2 {
+    if expect_count(arguments, 2).is_err() {
         eprintln!("mv: usage: mv source destination");
-        return 2;
+        return EXIT_USAGE;
     }
     let result = (|| -> Result<(), u64> {
         let source = normalize(arguments[0])?;

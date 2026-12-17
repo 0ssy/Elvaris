@@ -6,24 +6,24 @@
 #![no_std]
 #![no_main]
 
-use userland::{eprintln, errno, normalize, parse_octal};
+use userland::commands::{EXIT_USAGE, parse_mode};
+use userland::{eprintln, errno, normalize};
 
 fn user_main(arguments: &[&str]) -> i32 {
     if arguments.len() < 2 {
         eprintln!("chmod: usage: chmod mode path...");
-        return 2;
+        return EXIT_USAGE;
     }
-    let mode = match parse_octal(arguments[0]) {
-        Some(mode) if mode <= 7 => mode,
-        _ => {
-            eprintln!("chmod: {}: the mode is not a number from 0 to 7", arguments[0]);
-            return 2;
+    let mode = match parse_mode(arguments[0]) {
+        Ok(mode) => mode,
+        Err(error) => {
+            eprintln!("chmod: {}: {}", arguments[0], error.description());
+            return EXIT_USAGE;
         }
     };
     let mut status = 0;
-    for argument in arguments {
-        let result = normalize(argument)
-            .and_then(|path| userland::chmod(path.as_str(), mode));
+    for argument in &arguments[1..] {
+        let result = normalize(argument).and_then(|path| userland::chmod(path.as_str(), mode));
         if let Err(error) = result {
             eprintln!("chmod: {}: {}", argument, errno::text(error));
             status = 1;

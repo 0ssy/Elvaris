@@ -44,20 +44,24 @@ It is written for anyone who adds a program or reads one.
 ### The library
 
 `userland/src/lib.rs` holds the system call wrappers (`open`, `read`,
-`write`, `close`, `seek`, `getdents`, `stat`, `spawn`, `wait`, `exit`,
-`dup`, `dup2`, `mkdir`, `unlink`, `rmdir`, `rename`, `chmod`, `kill`,
-`dmesg`, `mount`, `umount`, `sync`, `mkfs`, ...), the `println!` and
-`eprintln!` macros, the `errno` module with the text of every error, and
-`parse_number`.
+`write`, `close`, `seek`, `getdents`, `stat`, `spawn`, `spawn_stdio`,
+`wait`, `wait_pid`, `wait_status`, `exit`, `dup`, `dup2`, `mkdir`,
+`unlink`, `rmdir`, `rename`, `chmod`, `kill`, `dmesg`, `mount`, `umount`,
+`sync`, `mkfs`, `setuid`, ...), the `println!` and `eprintln!` macros and
+the `errno` module with the text of every error.
+
+Two modules are shared with the kernel: `userland::shell`
+(`Kernel/src/shell.rs`, the parser of the command line: quotes, `;`,
+redirection, `$?` and the bounds) and `userland::commands`
+(`Kernel/src/commands.rs`, the argument parsers of the utilities). Both
+are tested on the host (`shell::tests`, `commands::tests`).
 
 ### The programs
 
 | Program | Path | What it does | Exit status |
 |---------|------|--------------|-------------|
 | `init` | `/init` | the service supervisor: reads `/etc/services`, starts the services in order, restarts them by policy, reports terminal failures (see `docs/phase9-service-lifecycle.md`) | 0, or 1 when a service failed or the manifest is invalid |
-| `sh` | `/bin/sh` | the shell: built-ins, programs, redirection | 0, or the status of the last command |
-| `echo` | `/bin/echo` | writes its arguments | 0 |
-| `pwd` | `/bin/pwd` | writes the working directory of the shell (`/`) | 0 |
+| `sh` | `/bin/sh` | the shell: built-ins, programs, sequential commands, redirection, `$?` | 0, or the status of the last command; `exit N` ends it with `N` |
 | `ls` | `/bin/ls` | lists a directory; directories end with `/` | 0, 1 when a path is missing |
 | `cat` | `/bin/cat` | copies files to the standard output | 0, 1 when a file is missing |
 | `mkdir` | `/bin/mkdir` | creates a directory | 0, 1 |
@@ -79,21 +83,48 @@ It is written for anyone who adds a program or reads one.
 The built-ins of the shell are `help`, `pwd`, `cd`, `echo`, `mem`, `sync`,
 `clear`, `true`, `false`, `exit`, `shutdown` and `reboot`. `cd` changes
 the working directory of the shell; every other command runs as a child
-process.
+process. The programs `/bin/echo`, `/bin/pwd`, `/bin/true` and
+`/bin/false` are still installed (every file of `userland/src/bin` is),
+but the shell runs its built-in when the name is `echo`, `pwd`, `true`
+or `false`; run the program by its path (`/bin/echo`). The complete
+contract of every command is in `docs/native-commands.md`.
 
 ### Redirection
 
 `command > file` truncates the file and writes the standard output of the
 program into it. `command >> file` appends. `command < file` makes the
-file the standard input. The shell opens the file, passes the descriptor
-to the child through `dup2`, and closes its own copy. The shell waits for
-the child and reports its status.
+file the standard input. The shell opens the file. For a program it
+passes its descriptor to the child with `spawn_stdio` (the kernel
+duplicates the handle for the child) and closes its own descriptor before
+it waits. For a built-in it uses `dup2` and restores the old descriptors
+afterwards. A redirection that cannot be opened stops the command with
+status 1. The standard error is never redirected. The shell waits for the
+child, reports its status and keeps running.
+
+### Command line
+
+A line holds up to four commands separated by `;`, up to 32 words per
+command of up to 255 bytes each, and up to 256 bytes in total (the line
+itself is limited to 256 bytes by the console; a longer line is
+discarded as a whole). Words are separated by spaces and tabs; single
+and double quotes and the backslash quote a character. `$?` is replaced
+by the status of the previous command. A line that is empty or that
+starts with `#` is ignored. A line that the parser rejects is not run at
+all. The first word of a command names it: a built-in, a program of
+`/bin`, or a path. An unknown name prints `sh: name: command not found`
+(status 127); a program that the kernel refuses to start prints `sh:
+name: text` (status 126). A program prints `exit status: N` when it
+ends.
 
 ## Error behavior
 
 | Situation | Behavior |
 |-----------|----------|
 | missing argument | usage text on the standard error, exit status 2 |
+| unknown option, invalid value, too many arguments | message and exit status 2 |
+| command that does not exist | `sh: name: command not found`, exit status 127 |
+| command that the kernel refuses to start | `sh: name: text`, exit status 126 |
+| line rejected by the parser (quote not closed, too many words) | `sh: text`, the line is not run, exit status 2 |
 | missing file | message `name: path: no such file or directory`, exit status 1 |
 | no permission | message `name: path: permission denied`, exit status 1 |
 | medium failure | message with the error text, exit status 1 |
@@ -109,6 +140,13 @@ the child and reports its status.
 | Test | Where |
 |------|-------|
 | the shell answers the built-ins | `Kernel/tests/userland.rs` |
+| sequential commands, `$?`, unknown command | `Kernel/tests/userland.rs`: `the_shell_runs_sequential_commands_and_reports_the_previous_status` |
+| redirection `>`, `>>`, `<`, failed redirection | `redirection_writes_appends_and_reads_files` |
+| every utility launches and returns its status, children reaped, baselines restored | `each_utility_launches_and_returns_its_exit_status` |
+| misuse reports status 2 | `the_shell_reports_misuse_with_status_2` |
+| long line, too many words, unclosed quote | `a_long_line_and_too_many_words_are_rejected_without_running_anything` |
+| permissions and directories | `permissions_are_enforced_and_directories_are_checked` |
+| parser, command argument parsers, console line reader | `cargo test -p kernel --lib`: `shell::tests`, `commands::tests`, `console::tests` |
 | the shell runs a program and reports its status | `Kernel/tests/userland.rs` |
 | the shell reports unknown commands and missing files | `Kernel/tests/userland.rs` |
 | persistence of a file written by the shell | `Kernel/tests/storage.rs` |
@@ -119,9 +157,16 @@ the child and reports its status.
 
 ## Known limitations
 
-- The shell has no variables, no quotes, no pipes, no job control and no
-  history.
-- The working directory of the shell is always `/`; paths are absolute.
+- The shell has no variables other than `$?`, no pipes, no job control, no
+  history, no globbing, no `&&` and `||` and no here-documents.
+- There is no standard error redirection (`2>`), and a command may have one
+  input and one output redirection; the last one wins.
+- `cat` without a file and without a redirection reads the console and does
+  not end (the console has no end-of-file).
+- `exit N` with `N` not 0 makes init restart the session shell (its policy
+  is `on-failure`).
+- A program cannot receive more than 256 bytes of argument text.
+- The timestamps of files are not changed by a program.
 - `ps` shows the name of the program as the kernel knows it.
 - The programs are installed by the kernel at boot; a changed program
   needs a new kernel image.

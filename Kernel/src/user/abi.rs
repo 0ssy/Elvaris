@@ -22,7 +22,7 @@ pub const FIRST_SYSCALL: u64 = 1;
 /// The calls 1 to 20 are contiguous; calls 21 to 39 were assigned after
 /// them, and call 40 by the Phase 9 supervisor. No existing call was ever
 /// renumbered.
-pub const LAST_SYSCALL: u64 = 40;
+pub const LAST_SYSCALL: u64 = 41;
 /// The syscall that reports this ABI's version record.
 pub const SYS_ABI_VERSION: u64 = 20;
 
@@ -47,6 +47,8 @@ pub const SYS_GETGID: u64 = 18;
 pub const SYS_SPAWN: u64 = 19;
 /// Phase 9: wait for any child and report which child exited.
 pub const SYS_WAIT_STATUS: u64 = 40;
+/// Phase 10: start a child with chosen standard descriptors.
+pub const SYS_SPAWN_STDIO: u64 = 41;
 
 /// The fixed serialized size of an ABI version record.
 pub const VERSION_RECORD_SIZE: usize = 32;
@@ -108,6 +110,7 @@ pub const fn is_assigned_syscall(number: u64) -> bool {
             | SYS_SPAWN
             | SYS_ABI_VERSION
             | SYS_WAIT_STATUS
+            | SYS_SPAWN_STDIO
     )
 }
 
@@ -168,6 +171,7 @@ mod tests {
             SYS_SPAWN,
             SYS_ABI_VERSION,
             SYS_WAIT_STATUS,
+            SYS_SPAWN_STDIO,
         ];
         for index in 0..20 {
             assert_eq!(numbers[index], (index + 1) as u64);
@@ -182,7 +186,7 @@ mod tests {
         // calls 21 to 39 are assigned by the kernel dispatch only.
         assert!(!is_assigned_syscall(21) && !is_assigned_syscall(39));
         assert!(!is_assigned_syscall(0));
-        assert!(!is_assigned_syscall(41));
+        assert!(!is_assigned_syscall(42));
         assert!(!is_assigned_syscall(u64::MAX));
     }
 
