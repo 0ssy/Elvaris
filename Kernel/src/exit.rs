@@ -44,6 +44,10 @@ pub const EXIT_EXCEPTION: u32 = 0x13;
 /// # Safety
 /// Port I/O is inherently unsafe. Call this only from the final shutdown path.
 pub unsafe fn exit(status: u32) {
+    // QEMU closes the serial endpoint as soon as the debug-exit port is
+    // written, so all diagnostic bytes must leave COM1 first. Keeping this
+    // here covers normal shutdown, panic, and exception termination paths.
+    unsafe { crate::serial::flush() };
     // QEMU's debug exit device accepts one byte at a time on port 0x402.
     unsafe {
         write_port(DEBUGCON_PORT, (status & 0xFF) as u8);
