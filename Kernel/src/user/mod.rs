@@ -218,6 +218,7 @@ pub fn start_userland() -> Result<Outcome, UserError> {
     }
 
     let resource_baseline = userland_resource_baseline();
+    report_userland_resource_baseline("before", resource_baseline);
     let Some(pid) = crate::process::register(INIT_PROGRAM, None, 0) else {
         return Err(UserError::ProcessTableFull);
     };
@@ -300,9 +301,20 @@ fn userland_resource_baseline() -> UserlandResourceBaseline {
     }
 }
 
+fn report_userland_resource_baseline(label: &str, snapshot: UserlandResourceBaseline) {
+    unsafe {
+        serial::write_str("Elvaris kernel: resource: userland ");
+        serial::write_str(label);
+        serial::write_str("=");
+        serial::write_fmt(core::format_args!("{:?}", snapshot));
+        serial::write_newline();
+    }
+}
+
 fn verify_userland_resource_baseline(expected: UserlandResourceBaseline) {
     crate::process::release_deferred_kernel_stacks();
     let actual = userland_resource_baseline();
+    report_userland_resource_baseline("after", actual);
     // The process table's backing Vec may retain capacity after the last
     // process is removed. The resulting global heap usage is not process-owned
     // and is explicitly excluded from ResourceSnapshot ownership accounting.
