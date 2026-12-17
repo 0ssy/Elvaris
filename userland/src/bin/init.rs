@@ -1,28 +1,48 @@
 //! `init` is the first program of the machine. It starts the shell and
-//! waits for it. When the shell ends, init ends with the exit code of the
-//! shell, so the kernel knows that the session is over.
+//! supervises it with a bounded restart policy. A clean shell exit ends the
+//! interactive session; a failed shell is restarted for recovery.
 //!
-//! The supervisor of the later phases replaces this simple start: it keeps
-//! the system alive when the shell fails, offers a recovery mode, and
-//! restarts programs that crash.
+//! The policy is intentionally bounded. A permanently failing shell must not
+//! create an infinite boot loop or consume the process/resource budget.
 
 #![no_std]
 #![no_main]
 
 use userland::{eprintln, println};
 
+const MAX_SHELL_RESTARTS: usize = 3;
+
 fn user_main(_arguments: &[&str]) -> i32 {
-    println!("init: starting the shell");
-    match userland::run("/bin/sh", "") {
-        Ok(code) => {
-            if code != 0 {
-                eprintln!("init: the shell ended with status {}", code);
+    let mut restarts = 0;
+    loop {
+        println!("init: starting the shell");
+        match userland::run("/bin/sh", "") {
+            Ok(0) => return 0,
+            Ok(code) => {
+                if restarts >= MAX_SHELL_RESTARTS {
+                    eprintln!("init: shell restart limit reached after status {}", code);
+                    return code;
+                }
+                restarts += 1;
+                eprintln!(
+                    "init: shell ended with status {}; restarting ({}/{})",
+                    code, restarts, MAX_SHELL_RESTARTS
+                );
             }
-            code
-        }
-        Err(error) => {
-            eprintln!("init: the shell could not start: {}", userland::errno::text(error));
-            1
+            Err(error) => {
+                if restarts >= MAX_SHELL_RESTARTS {
+                    eprintln!(
+                        "init: shell restart limit reached: {}",
+                        userland::errno::text(error)
+                    );
+                    return 1;
+                }
+                restarts += 1;
+                eprintln!(
+                    "init: the shell could not start: {}; restarting ({}/{})",
+                    userland::errno::text(error), restarts, MAX_SHELL_RESTARTS
+                );
+            }
         }
     }
 }

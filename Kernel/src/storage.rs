@@ -38,6 +38,14 @@ static DATA_DEVICE: Mutex<Option<Box<dyn BlockDevice>>> = Mutex::new(None);
 /// The directories the filesystem of the machine holds.
 pub const DIRECTORIES: [&str; 4] = ["/bin", "/dev", "/etc", "/tmp"];
 
+/// The initial service policy consumed by `/init`.
+///
+/// The format is deliberately line-oriented and stable: `name program policy
+/// max-restarts`. It is a data contract, not executable configuration.
+pub const SERVICES_FILE: &str =
+    "# Elvaris service policy v1\n\
+shell /bin/sh on-failure 3\n";
+
 /// The signature of a partition table at the start of a disk.
 const PARTITION_TABLE: &[u8; 8] = b"EFI PART";
 
@@ -239,6 +247,10 @@ fn install_system(fs: &mut MemFs) -> Result<(), FsError> {
         fs.create_dir(directory, Permissions::directory())?;
     }
     crate::user::programs::install(fs)?;
+    fs.create_file("/etc/services", Permissions::system_write())?;
+    let handle = fs.open("/etc/services", crate::fs::OpenFlags::write())?;
+    fs.write(handle, SERVICES_FILE.as_bytes())?;
+    fs.close(handle)?;
     fs.sync()?;
     Ok(())
 }

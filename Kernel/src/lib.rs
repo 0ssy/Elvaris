@@ -23,6 +23,7 @@ pub mod heap;
 pub mod cpu;
 
 pub mod process;
+pub mod service;
 pub mod user;
 pub mod security;
 pub mod net;
