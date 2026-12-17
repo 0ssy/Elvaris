@@ -33,6 +33,7 @@ const REQUEST_WRITE: u32 = 1;
 const REQUEST_FLUSH: u32 = 4;
 
 /// The feature bit that says that the device can flush its medium.
+const FEATURE_RO: u64 = 1 << 5;
 const FEATURE_FLUSH: u64 = 1 << 9;
 
 /// The offset of the header of a request inside the buffer of the request.
@@ -55,6 +56,10 @@ pub struct VirtioBlockDevice {
     blocks: usize,
     /// The physical address of the buffer of the requests.
     request: u64,
+    /// Whether the device advertised the read-only feature.
+    read_only: bool,
+    /// Whether the device advertised the flush feature.
+    flush_supported: bool,
 }
 
 impl VirtioBlockDevice {
@@ -70,17 +75,24 @@ impl VirtioBlockDevice {
         mapper: &mut Mapper,
         slot: usize,
     ) -> Result<Self, VirtioError> {
-        let transport = Transport::new(device, mapper, FEATURE_FLUSH, slot)?;
+        let transport = Transport::new(device, mapper, FEATURE_RO | FEATURE_FLUSH, slot)?;
+        if transport.queue_count() == 0 {
+            return Err(VirtioError::NoQueue);
+        }
 
         // The capacity of the disk is the number of blocks it holds.
         let capacity = transport
             .device_config_u64(0)
             .ok_or(VirtioError::NoCapabilities)?;
+        let blocks = usize::try_from(capacity).map_err(|_| VirtioError::NoCapabilities)?;
+        if blocks == 0 {
+            return Err(VirtioError::NoCapabilities);
+        }
 
         // The requests travel through the first virtqueue of the device.
         let size = transport.queue_size(0);
-        if size == 0 {
-            return Err(VirtioError::NoQueue);
+        if size < 3 {
+            return Err(VirtioError::QueueTooSmall);
         }
 
         // The memory of the virtqueue has to be physically contiguous: the
@@ -93,20 +105,50 @@ impl VirtioBlockDevice {
             .allocate_frames(pages as usize)
             .map_err(VirtioError::MappingFailed)?;
         let (descriptor, available, used) = queue_layout(memory, size);
-        let notify = transport.setup_queue(0, descriptor, available, used)?;
+        // The device reaches the queue through physical addresses, but the
+        // processor writes it through the direct map of physical memory.
+        let direct = crate::vmm::physical_memory_offset();
+        // The frames may hold whatever the machine left behind. The device
+        // reads the available and used rings as soon as the queue is
+        // enabled, so they have to start empty and the descriptor table has
+        // to start empty as well.
+        // SAFETY: the frames were just allocated for this queue, are not
+        // used by anything else, and cover the whole queue.
+        unsafe {
+            core::ptr::write_bytes(
+                (memory + direct) as *mut u8,
+                0,
+                (pages as u64 * PAGE_SIZE) as usize,
+            );
+        }
+        let notify = transport.setup_queue(0, size, descriptor, available, used)?;
 
         // The buffer of the requests holds the header, the data, and the
         // status of the request. It fits in one page.
         let request = mapper
             .allocate_frames(1)
             .map_err(VirtioError::MappingFailed)?;
+        // SAFETY: the frame was just allocated for the buffer of the
+        // requests, and the whole buffer is inside it.
+        unsafe {
+            core::ptr::write_bytes((request + direct) as *mut u8, 0, PAGE_SIZE as usize);
+        }
 
         transport.set_ready();
 
         Ok(VirtioBlockDevice {
-            queue: Queue::new(0, descriptor, available, used, notify, size),
-            blocks: capacity as usize,
+            queue: Queue::new(
+                0,
+                descriptor + direct,
+                available + direct,
+                used + direct,
+                notify,
+                size,
+            ),
+            blocks,
             request,
+            read_only: transport.has_feature(FEATURE_RO),
+            flush_supported: transport.has_feature(FEATURE_FLUSH),
         })
     }
 
@@ -162,7 +204,7 @@ impl VirtioBlockDevice {
             }
         }
 
-        self.queue
+        let used_length = self.queue
             .submit(
                 self.request + HEADER_OFFSET,
                 self.request + DATA_OFFSET,
@@ -171,6 +213,10 @@ impl VirtioBlockDevice {
                 self.request + STATUS_OFFSET,
             )
             .map_err(|_| BlockError::IoError)?;
+        let expected_length = if read { data.len() as u32 + 1 } else { 1 };
+        if used_length != expected_length {
+            return Err(BlockError::IoError);
+        }
 
         // SAFETY: the status of the request is written by the host.
         if self.status() != STATUS_OK {
@@ -195,17 +241,20 @@ impl VirtioBlockDevice {
 
     /// Ask the host to write everything it has into the medium.
     fn flush_device(&mut self) -> Result<(), BlockError> {
+        if !self.flush_supported {
+            // The negotiated device contract does not promise a flush
+            // operation. Do not submit an unsupported request type.
+            return Ok(());
+        }
         self.write_header(REQUEST_FLUSH, 0);
 
-        self.queue
-            .submit(
-                self.request + HEADER_OFFSET,
-                self.request + DATA_OFFSET,
-                0,
-                false,
-                self.request + STATUS_OFFSET,
-            )
+        let used_length = self
+            .queue
+            .submit_without_data(self.request + HEADER_OFFSET, self.request + STATUS_OFFSET)
             .map_err(|_| BlockError::IoError)?;
+        if used_length != 1 {
+            return Err(BlockError::IoError);
+        }
 
         if self.status() != STATUS_OK {
             return Err(BlockError::IoError);
@@ -239,6 +288,9 @@ impl BlockDevice for VirtioBlockDevice {
     }
 
     fn write_block(&mut self, index: usize, buffer: &[u8]) -> Result<(), BlockError> {
+        if self.read_only {
+            return Err(BlockError::ReadOnly);
+        }
         if index >= self.blocks {
             return Err(BlockError::OutOfRange);
         }

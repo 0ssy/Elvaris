@@ -25,6 +25,9 @@ pub use crate::process::process::{
 
 pub const MAX_PROCESSES: usize = 16;
 
+/// The process identifier of the first program of the machine (init).
+pub const INIT_PID: ProcessId = ProcessId(1);
+
 /// The table of the processes of the machine.
 pub struct ProcessTable {
     /// The processes, in the order they were created.
@@ -210,6 +213,7 @@ fn register_process(
         parent,
         wait_target: None,
         wake_result: None,
+        wait_status_buffer: None,
         security,
         state: ProcessState::Created,
         status: ExitStatus::Pending,
@@ -221,7 +225,7 @@ fn register_process(
             stack_pointer: 0,
         },
         program: crate::process::process::ProgramDescriptor { entry },
-        resources: crate::process::process::ResourceTable::empty(),
+        fds: crate::process::process::FdTable::console(),
         interrupt_stack: 0,
         frames_owned: 0,
         syscalls: 0,
@@ -292,8 +296,8 @@ pub fn add_open_handle(pid: ProcessId, handle: u32) -> Result<(), ProcessResourc
     let process = table
         .get_mut(pid)
         .ok_or(ProcessResourceError::ProcessNotFound)?;
-    match process.resources.try_add_handle(handle) {
-        Ok(()) => Ok(()),
+    match process.fds.install(handle) {
+        Ok(_fd) => Ok(()),
         Err(ResourceTableInsertError::Duplicate) => {
             Err(ProcessResourceError::DuplicateHandle)
         }
@@ -306,7 +310,7 @@ pub fn remove_open_handle(pid: ProcessId, handle: u32) -> Result<(), ProcessReso
     let process = table
         .get_mut(pid)
         .ok_or(ProcessResourceError::ProcessNotFound)?;
-    if process.resources.remove_handle(handle) {
+    if process.fds.resources.remove_handle(handle) {
         Ok(())
     } else {
         Err(ProcessResourceError::HandleNotOwned)
@@ -317,14 +321,155 @@ pub fn owns_open_handle(pid: ProcessId, handle: u32) -> bool {
     TABLE
         .lock()
         .get(pid)
-        .is_some_and(|process| process.resources.contains_handle(handle))
+        .is_some_and(|process| process.fds.resources.contains_handle(handle))
+}
+
+/// The number of descriptors a process may hold, the standard ones
+/// included.
+pub use crate::process::process::MAX_FDS;
+
+/// What a change of a descriptor did: the slot that was there before, and
+/// the handles that no descriptor holds any more and that the caller has to
+/// close in the filesystem.
+#[derive(Debug, Clone, Copy)]
+pub struct FdChange {
+    pub old: Option<crate::process::process::FdSlot>,
+    pub released: [u32; MAX_RESOURCES],
+    pub released_count: usize,
+}
+
+impl FdChange {
+    pub const fn none() -> Self {
+        Self {
+            old: None,
+            released: [0; MAX_RESOURCES],
+            released_count: 0,
+        }
+    }
+
+    /// The handles to close, in the filesystem.
+    pub fn handles(&self) -> &[u32] {
+        &self.released[..self.released_count]
+    }
+}
+
+/// The errors of a change of a descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FdError {
+    ProcessNotFound,
+    InvalidDescriptor,
+    HandleLimit,
+    DuplicateHandle,
+}
+
+/// What a descriptor of a process stands for.
+pub fn fd_slot(pid: ProcessId, fd: u64) -> Option<crate::process::process::FdSlot> {
+    TABLE.lock().get(pid).and_then(|process| process.fds.get(fd))
+}
+
+/// Give a process a console descriptor in the lowest free slot (0 when the
+/// table is empty) and return the descriptor. `dup` of a console descriptor
+/// uses it: the duplicated descriptor must not replace an existing one.
+pub fn install_console_fd(pid: ProcessId) -> Result<u64, FdError> {
+    let mut table = TABLE.lock();
+    let process = table.get_mut(pid).ok_or(FdError::ProcessNotFound)?;
+    for fd in 0..MAX_FDS {
+        if matches!(process.fds.get(fd as u64), None) {
+            process.fds.set(fd, crate::process::process::FdSlot::Console);
+            return Ok(fd as u64);
+        }
+    }
+    Err(FdError::HandleLimit)
+}
+
+/// Give a handle of the filesystem a free descriptor of a process.
+pub fn install_fd(pid: ProcessId, handle: u32) -> Result<u64, FdError> {
+    let mut table = TABLE.lock();
+    let process = table.get_mut(pid).ok_or(FdError::ProcessNotFound)?;
+    match process.fds.install(handle) {
+        Ok(fd) => Ok(fd as u64),
+        Err(ResourceTableInsertError::Duplicate) => Err(FdError::DuplicateHandle),
+        Err(ResourceTableInsertError::Capacity) => Err(FdError::HandleLimit),
+    }
+}
+
+/// Put a slot into a descriptor. When the slot is a file, `handle` is the
+/// handle of the filesystem the descriptor holds; it is registered for the
+/// process. The handles that the change released are returned in the
+/// result.
+pub fn set_fd(
+    pid: ProcessId,
+    fd: u64,
+    slot: crate::process::process::FdSlot,
+    handle: Option<u32>,
+) -> Result<FdChange, FdError> {
+    use crate::process::process::FdSlot;
+    let mut table = TABLE.lock();
+    let process = table.get_mut(pid).ok_or(FdError::ProcessNotFound)?;
+    let index = usize::try_from(fd).map_err(|_| FdError::InvalidDescriptor)?;
+    if index >= MAX_FDS {
+        return Err(FdError::InvalidDescriptor);
+    }
+    if process.fds.slot(index).is_none() && matches!(slot, FdSlot::Closed) {
+        // Closing a descriptor that is not open is an error, as it is in
+        // the classic systems.
+        return Err(FdError::InvalidDescriptor);
+    }
+    if let Some(handle) = handle {
+        process
+            .fds
+            .resources
+            .try_add_handle(handle)
+            .map_err(|error| match error {
+                ResourceTableInsertError::Duplicate => FdError::DuplicateHandle,
+                ResourceTableInsertError::Capacity => FdError::HandleLimit,
+            })?;
+    }
+    let old = process.fds.set(index, slot);
+    let mut change = FdChange {
+        old,
+        ..FdChange::none()
+    };
+    change.released_count = process.fds.prune(&mut change.released);
+    Ok(change)
+}
+
+/// Change the identity of a process. Only the owner of the machine may do it.
+pub fn set_identity(pid: ProcessId, uid: u64, gid: u64) -> bool {
+    if uid > u32::MAX as u64 || gid > u32::MAX as u64 {
+        return false;
+    }
+    let mut table = TABLE.lock();
+    let Some(process) = table.get_mut(pid) else {
+        return false;
+    };
+    process.security.uid = uid;
+    process.security.gid = gid;
+    true
+}
+
+/// The number of file descriptors that the process that runs now holds,
+/// the standard ones excluded. `None` when no program runs.
+pub fn open_handles_of_current() -> Option<usize> {
+    let pid = current_process()?;
+    TABLE
+        .lock()
+        .get(pid)
+        .map(|process| process.fds.file_count())
+}
+
+/// The identity of the process that is running now.
+pub fn current_identity() -> Option<(u64, u64)> {
+    let pid = current_process()?;
+    let process = find(pid)?;
+    Some((process.security.uid, process.security.gid))
 }
 
 pub fn process_resource_table_is_consistent(pid: ProcessId) -> bool {
     TABLE
         .lock()
         .get(pid)
-        .is_some_and(|process| process.resources.is_consistent())
+        .is_some_and(|process| process.fds.is_consistent())
 }
 
 /// Save a process's complete interrupt return frame.
@@ -382,6 +527,31 @@ pub fn has_execution_context(pid: ProcessId) -> bool {
 
 pub fn pending_wake_result(pid: ProcessId) -> Option<(ProcessId, ExitStatus)> {
     TABLE.lock().get(pid)?.wake_result
+}
+
+/// Remember the record address of a `wait_status` call of the process.
+pub fn set_wait_status_buffer(pid: ProcessId, address: u64) -> bool {
+    let mut table = TABLE.lock();
+    let Some(process) = table.get_mut(pid) else {
+        return false;
+    };
+    process.wait_status_buffer = Some(address);
+    true
+}
+
+/// Forget the record address of a `wait_status` call.
+pub fn clear_wait_status_buffer(pid: ProcessId) {
+    let mut table = TABLE.lock();
+    if let Some(process) = table.get_mut(pid) {
+        process.wait_status_buffer = None;
+    }
+}
+
+/// Take the record address of a `wait_status` call, so that it is written
+/// once.
+pub fn take_wait_status_buffer(pid: ProcessId) -> Option<u64> {
+    let mut table = TABLE.lock();
+    table.get_mut(pid).and_then(|process| process.wait_status_buffer.take())
 }
 
 /// Set the return register of a saved process context.
@@ -500,9 +670,18 @@ pub fn finish(pid: ProcessId, status: ExitStatus) {
 
     let mut sched = scheduler::lock();
     sched.detach(pid);
+    // The children of the process that ended become orphans. They are given
+    // to init, which reaps them when they end, so that no finished process
+    // stays in the table unreaped. init itself has no parent to give its
+    // children to.
+    let guardian = if pid == INIT_PID || table.get(INIT_PID).is_none() {
+        None
+    } else {
+        Some(INIT_PID)
+    };
     for child in &mut table.processes {
         if child.parent == Some(pid) {
-            child.parent = None;
+            child.parent = guardian;
         }
     }
 
@@ -595,7 +774,7 @@ pub fn reap(pid: ProcessId) -> bool {
             return false;
         }
     }
-    let (handles, handle_count) = collect_open_handles(&table.processes[process_index].resources);
+    let (handles, handle_count) = collect_open_handles(&table.processes[process_index].fds.resources);
     drop(table);
 
     let mut closed = [false; MAX_RESOURCES];
@@ -621,7 +800,7 @@ pub fn reap(pid: ProcessId) -> bool {
         return false;
     };
     let failed_closes = apply_closed_handle_results(
-        &mut table.processes[process_index].resources,
+        &mut table.processes[process_index].fds.resources,
         &handles,
         &closed,
         handle_count,
@@ -651,7 +830,7 @@ pub fn reap(pid: ProcessId) -> bool {
     if let Some(slot) = deferred_slot {
         deferred[slot] = process.execution_context.take();
     }
-    process.resources.clear();
+    process.fds.clear();
     process.state = ProcessState::Reaped;
     process.wait_target = None;
     process.wake_result = None;
@@ -664,6 +843,11 @@ pub fn reap(pid: ProcessId) -> bool {
 /// Reap a process exactly once (idempotent). Returns true only on first successful reap.
 pub fn reap_once(pid: ProcessId) -> bool {
     reap(pid)
+}
+
+/// The identifiers of every process in the table, in table order.
+pub fn pids() -> alloc::vec::Vec<ProcessId> {
+    TABLE.lock().processes.iter().map(|process| process.id).collect()
 }
 
 /// The number of processes the table holds.
@@ -955,7 +1139,7 @@ pub fn current_process() -> Option<ProcessId> {
 /// Resource usage snapshot for a process.
 pub fn resource_usage(pid: ProcessId) -> Option<(usize, u64, u64)> {
     let table = TABLE.lock();
-    table.processes.iter().find(|p| p.id == pid).map(|p| (p.resources.count, p.frames_owned, p.syscalls))
+    table.processes.iter().find(|p| p.id == pid).map(|p| (p.fds.file_count(), p.frames_owned, p.syscalls))
 }
 
 /// Count open handles and owned address-space frames across the process table.
@@ -963,7 +1147,7 @@ pub fn resource_totals() -> (usize, usize) {
     let table = TABLE.lock();
     table.processes.iter().fold((0, 0), |(handles, frames), process| {
         (
-            handles + process.resources.count,
+            handles + process.fds.file_count(),
             frames + process.address_space.owned_frames_count,
         )
     })
@@ -972,7 +1156,7 @@ pub fn resource_totals() -> (usize, usize) {
 pub fn resource_accounting_is_consistent() -> bool {
     let table = TABLE.lock();
     table.processes.iter().all(|process| {
-        process.resources.is_consistent()
+        process.fds.is_consistent()
             && process.frames_owned == process.address_space.owned_frames_count as u64
             && process.address_space.owned_count == process.address_space.owned_frames_count
     })
@@ -1033,7 +1217,7 @@ pub fn resource_snapshot() -> ResourceSnapshot {
             if process.address_space.user_pages != 0 {
                 user_stacks += 1;
             }
-            open_handles += process.resources.count;
+            open_handles += process.fds.file_count();
             if process.execution_context.is_some() {
                 kernel_stacks += 1;
             }
@@ -1219,7 +1403,7 @@ fn process_info(table: &ProcessTable, process: &Process) -> ProcessInfo {
         started_at_tick: process.started_at_tick,
         cpu_ticks: process.cpu_ticks,
         memory_bytes,
-        handles: process.resources.count,
+        handles: process.fds.file_count(),
         child_count: table
             .processes
             .iter()
@@ -1264,6 +1448,17 @@ mod tests {
 
     fn register(name: &str, parent: Option<ProcessId>, entry: u64) -> ProcessId {
         super::register(name, parent, entry).expect("test process registration")
+    }
+
+    #[test]
+    fn an_unrepresentable_identity_is_rejected_without_partial_update() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        clear_scheduler();
+        let pid = register("identity", None, 0x1234);
+        assert!(set_identity(pid, 17, 19));
+        assert!(!set_identity(pid, 23, u32::MAX as u64 + 1));
+        let process = inspect(pid).expect("the process remains registered");
+        assert_eq!((process.uid, process.gid), (17, 19));
     }
 
     #[test]
@@ -1606,6 +1801,40 @@ mod tests {
         assert_eq!(scheduler_blocked_count(), 0);
         assert_eq!(scheduler_runnable_count(), 0);
         assert_eq!(find(child).unwrap().parent, None);
+    }
+
+    #[test]
+    fn orphaned_children_are_given_to_init() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        clear_scheduler();
+        let init = register("init", None, 0);
+        let parent = register("parent", Some(init), 0);
+        let child = register("child", Some(parent), 0);
+        let grandchild = register("grandchild", Some(child), 0);
+        assert_eq!(init, INIT_PID);
+
+        // The children of a process that ends go to init.
+        finish(parent, ExitStatus::Exited(0));
+        assert_eq!(find(child).unwrap().parent, Some(INIT_PID));
+        assert_eq!(find(grandchild).unwrap().parent, Some(child));
+
+        // A child of the orphan that ends goes to init as well.
+        finish(child, ExitStatus::Exited(4));
+        assert_eq!(find(grandchild).unwrap().parent, Some(INIT_PID));
+
+        // A process is reaped once.
+        assert!(reap(child));
+        assert!(find(child).is_none());
+        assert!(!reap(child));
+
+        // init has no guardian for its own children.
+        finish(init, ExitStatus::Exited(0));
+        assert_eq!(find(grandchild).unwrap().parent, None);
+        finish(grandchild, ExitStatus::Exited(7));
+        assert!(reap(init));
+        assert!(reap(grandchild));
+        assert!(reap(parent));
+        assert!(find(init).is_none() && find(grandchild).is_none() && find(parent).is_none());
     }
 
     #[test]

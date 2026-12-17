@@ -24,11 +24,11 @@ const HEAP_MARKERS: &[&str] = &[
     "Elvaris kernel: heap: self_test ok",
     // The provisional heap layout.
     "Elvaris kernel: heap: base=0xffffa00000000000",
-    "reserved_bytes=67108864 mapped_pages=256",
+    "reserved_bytes=67108864 mapped_pages=8192",
     "Elvaris kernel: heap: frames=0x",
     // The allocator statistics: a 1 MiB heap, completely free again after
     // the self test.
-    "Elvaris kernel: heap: capacity=1048576 used=0 free=1048544 blocks=1",
+    "Elvaris kernel: heap: capacity=33554432 used=0 free=33554400 blocks=1",
     "Elvaris kernel: --- end heap ---",
 ];
 

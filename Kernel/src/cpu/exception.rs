@@ -385,9 +385,24 @@ pub unsafe extern "C" fn elvaris_exception_entry(
             if reaped != child || result != status {
                 panic!("process: child wait result changed during wakeup");
             }
-            let return_value = match status {
-                crate::process::ExitStatus::Exited(code) => code,
-                _ => crate::user::exec::ABNORMAL_EXIT_CODE,
+            let code = crate::user::syscall::wait_code(status) as u64;
+            // A parent that blocked in `wait_status` gets the record of the
+            // reaped child in the buffer it validated before it blocked, and
+            // the pid as the result of the call. The address space of the
+            // parent is active here.
+            let record = crate::process::take_wait_status_buffer(pid);
+            let return_value = match record {
+                Some(address) => {
+                    if crate::user::pointer::validate_access(address, crate::user::syscall::WAIT_STATUS_SIZE, true).is_ok() {
+                        unsafe {
+                            crate::user::syscall::write_wait_record(address, child.0, crate::user::syscall::wait_code(status));
+                        }
+                        child.0
+                    } else {
+                        crate::user::syscall::failure(crate::user::syscall::error::INVALID_ARGUMENT)
+                    }
+                }
+                None => code,
             };
             if !crate::process::set_execution_return_value(pid, return_value) {
                 panic!("process: awakened parent has no saved syscall context");

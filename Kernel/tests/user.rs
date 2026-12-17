@@ -12,13 +12,13 @@ use common::{assert_boot_success, find_uefi_image, run_qemu};
 /// Markers the kernel must emit for a working user mode.
 const USER_MARKERS: &[&str] = &[
     // The address space the kernel built for the user program.
-    "Elvaris kernel: user: address space: start=0x8000000000 end=0x8000006000",
-    "Elvaris kernel: user: region: base=0x8000000000 pages=1",
-    "Elvaris kernel: user: region: base=0x8000001000 pages=1",
-    "Elvaris kernel: user: region: base=0x8000002000 pages=4",
+    "Elvaris kernel: user: address space: start=0x8000000000 end=0x8000020000",
+    "Elvaris kernel: user: region: base=0x8000000000 pages=16",
+    "Elvaris kernel: user: region: base=0x8000010000 pages=8",
+    "Elvaris kernel: user: region: base=0x8000018000 pages=8",
     // The transition into ring 3.
     "Elvaris kernel: user: starting the user program",
-    "Elvaris kernel: user: entry=0x8000000000 stack_top=0x8000006000",
+    "Elvaris kernel: user: entry=0x8000000000 stack_top=0x8000020000",
     // The output of the user program itself.
     "Elvaris kernel: user: abi_version ok",
     "Hello from user space!",

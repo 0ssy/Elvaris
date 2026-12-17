@@ -9,9 +9,8 @@
 //!
 //! | Path | Program |
 //! |------|---------|
-//! | `/init` | the first program of the machine: it starts the shell |
-//! | `/bin/sh` | the shell |
-//! | `/bin/hello` | a program that greets the person at the console |
+//! | `/bin/orphan-parent` | a parent that ends without waiting for its child |
+//! | `/bin/orphan-child` | the orphaned child of the orphan test |
 //! | `/bin/scheduler` | a scheduler and active-child wait test |
 //! | `/bin/scheduler-child` | the long-running child of the scheduler test |
 //! | `/bin/scheduler-fault` | a faulted-child wakeup and reap test |
@@ -20,30 +19,31 @@
 //! The programs are installed into the filesystem of the machine when the
 //! kernel starts, so that the shell finds them like any other program.
 
-pub mod hello;
-pub mod init;
+// The assembly programs below are kept for the scheduler tests. The
+// programs of the userland (the init program, the shell, the utilities) are
+// written in Rust and built by `build.rs`.
+pub mod orphan;
 pub mod scheduler;
-pub mod shell;
 
 use crate::fs::{FileSystem, FsError, MemFs, OpenFlags, Permissions};
 use crate::user::image;
 
-/// The path of every program of the initial filesystem.
-pub const PATHS: [&str; 7] = [
-    "/init",
-    "/bin/sh",
-    "/bin/hello",
+include!(concat!(env!("OUT_DIR"), "/programs.rs"));
+
+/// The path of every assembly program of the initial filesystem.
+pub const PATHS: [&str; 6] = [
+    "/bin/orphan-parent",
+    "/bin/orphan-child",
     "/bin/scheduler",
     "/bin/scheduler-child",
     "/bin/scheduler-fault",
     "/bin/scheduler-fault-child",
 ];
 
-/// The machine code of every program of the initial filesystem.
-pub const PAYLOADS: [fn() -> &'static [u8]; 7] = [
-    init::payload,
-    shell::payload,
-    hello::payload,
+/// The machine code of every assembly program of the initial filesystem.
+pub const PAYLOADS: [fn() -> &'static [u8]; 6] = [
+    orphan::parent_payload,
+    orphan::child_payload,
     scheduler::parent_payload,
     scheduler::child_payload,
     scheduler::fault_parent_payload,
@@ -58,6 +58,9 @@ pub const PAYLOADS: [fn() -> &'static [u8]; 7] = [
 pub fn install(fs: &mut MemFs) -> Result<(), FsError> {
     for (path, payload) in PATHS.iter().zip(PAYLOADS.iter()) {
         install_program(fs, path, payload())?;
+    }
+    for (path, payload) in NATIVE {
+        install_program(fs, path, payload)?;
     }
     Ok(())
 }

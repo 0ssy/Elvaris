@@ -32,10 +32,65 @@ pub unsafe fn init() {
 
 /// Write a single byte to COM1.
 ///
+/// The byte is also kept in the log of the kernel, so a program can read
+/// the diagnostics with the `dmesg` system call.
+///
 /// # Safety
 /// Requires that the UART is ready. Callers must ensure `init()` ran first.
 pub unsafe fn write_byte(byte: u8) {
-    unsafe { write_port(COM1_PORT, byte) };
+    // The transmitter holds one byte. Writing while it is still busy makes
+    // the UART drop the byte, so the kernel waits (bounded, the UART is
+    // always fast) until the transmitter can take the next one.
+    let mut spins = 0u32;
+    unsafe {
+        while read_port(COM1_LINE_STATUS) & LINE_STATUS_TRANSMITTER_EMPTY == 0 {
+            core::hint::spin_loop();
+            spins += 1;
+            if spins > 1_000_000 {
+                break;
+            }
+        }
+        write_port(COM1_PORT, byte);
+    }
+    record(byte);
+}
+
+/// The size of the log of the kernel, in bytes.
+pub const LOG_SIZE: usize = 8192;
+
+struct LogBuffer {
+    bytes: [u8; LOG_SIZE],
+    head: usize,
+    total: u64,
+}
+
+static LOG: spin::Mutex<LogBuffer> = spin::Mutex::new(LogBuffer {
+    bytes: [0; LOG_SIZE],
+    head: 0,
+    total: 0,
+});
+
+fn record(byte: u8) {
+    let mut log = LOG.lock();
+    let head = log.head;
+    log.bytes[head] = byte;
+    log.head = (head + 1) % LOG_SIZE;
+    log.total = log.total.wrapping_add(1);
+}
+
+/// Copy the most recent bytes of the log of the kernel into `out`.
+///
+/// Returns the number of bytes written. When the log is longer than `out`,
+/// only the newest bytes are copied.
+pub fn read_log(out: &mut [u8]) -> usize {
+    let log = LOG.lock();
+    let available = (log.total as usize).min(LOG_SIZE);
+    let count = available.min(out.len());
+    let start = (log.head + LOG_SIZE - count) % LOG_SIZE;
+    for (index, byte) in out[..count].iter_mut().enumerate() {
+        *byte = log.bytes[(start + index) % LOG_SIZE];
+    }
+    count
 }
 
 /// Write a byte slice to COM1.

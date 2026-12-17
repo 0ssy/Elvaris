@@ -27,6 +27,7 @@ mod sleep;
 mod hotplug;
 mod devicetree;
 mod process;
+mod service;
 mod security;
 mod net;
 mod serial;

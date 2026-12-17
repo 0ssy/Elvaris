@@ -68,8 +68,10 @@ pub const HEAP_VIRT_BASE: u64 = 0xFFFF_A000_0000_0000;
 /// Provisional size of the reserved heap address range (64 MiB).
 pub const HEAP_RESERVED_LEN: u64 = 0x0400_0000;
 
-/// Number of heap pages mapped during initialization (1 MiB).
-pub const HEAP_MAPPED_PAGES: usize = 256;
+/// Number of heap pages mapped during initialization (16 MiB). The user
+/// programs of the filesystem are installed at boot, so the heap has to
+/// hold them together with the kernel data structures.
+pub const HEAP_MAPPED_PAGES: usize = 8192;
 
 /// Size of the initially mapped heap region in bytes.
 pub const HEAP_MAPPED_LEN: u64 = HEAP_MAPPED_PAGES as u64 * PAGE_SIZE;
@@ -313,7 +315,16 @@ unsafe impl core::alloc::GlobalAlloc for KernelGlobalAlloc {
             Ok(ptr) => ptr.as_ptr(),
             // The kernel cannot continue without memory: an allocation that
             // fails is a fatal condition, and the panic handler reports it.
-            Err(_) => panic!("heap: global allocation failed"),
+            Err(err) => {
+                unsafe {
+                    serial::write_fmt(core::format_args!("Elvaris kernel: heap: alloc failed size={} align={} err={:?}\r\n", layout.size(), layout.align(), err));
+                    let st = stats();
+                    if let Ok(st) = st {
+                        serial::write_fmt(core::format_args!("Elvaris kernel: heap: stats used={} free={} blocks={}\r\n", st.arena.used_bytes, st.arena.free_bytes, st.arena.block_count));
+                    }
+                }
+                panic!("heap: global allocation failed")
+            }
         }
     }
 
@@ -461,7 +472,11 @@ pub fn self_test() -> Result<(), HeapError> {
     // 3. Exhaustion: allocate until the heap refuses, then release
     //    everything again.
     const CHUNK: usize = 64 * 1024;
-    const MAX_CHUNKS: usize = 32;
+    // Room for every chunk the mapped heap could hold, plus one.
+    const MAX_CHUNKS: usize = (HEAP_MAPPED_LEN as usize / CHUNK) + 1;
+    // The heap holds fewer chunks than this, whatever else is allocated:
+    // the loop below has to meet an `OutOfMemory` before the array is full.
+    let limit = (HEAP_MAPPED_LEN as usize / CHUNK) + 1;
     let mut chunks: [Option<NonNull<u8>>; MAX_CHUNKS] = [None; MAX_CHUNKS];
     let mut count = 0usize;
     loop {
@@ -477,8 +492,11 @@ pub fn self_test() -> Result<(), HeapError> {
             Err(err) => return Err(err),
         }
     }
-    if count == MAX_CHUNKS {
+    if count >= limit || count == MAX_CHUNKS {
         // The heap should have been exhausted before this many chunks.
+        for chunk in chunks.iter().flatten() {
+            let _ = dealloc(*chunk, CHUNK);
+        }
         return Err(HeapError::Corrupted);
     }
     for chunk in chunks.iter().flatten() {

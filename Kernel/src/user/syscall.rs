@@ -34,9 +34,9 @@
 //! | 1 | `write(fd, buffer, length)` | write to the console or to a file |
 //! | 2 | `exit(code)` | end the program |
 //! | 3 | `open(path, length, flags)` | open a file |
-//! | 4 | `read(fd, buffer, length)` | read a line or read a file |
+//! | 4 | `read(fd, buffer, length)` | read a line of the console or read a file |
 //! | 5 | `getdents(path, length, buffer, length)` | list a directory |
-//! | 6 | `close(fd)` | close a file |
+//! | 6 | `close(fd)` | close a descriptor |
 //! | 7 | `stat(path, length, buffer)` | read the metadata of an object |
 //! | 8 | `exec(path, length, arguments, length)` | run a program |
 //! | 9 | `meminfo()` | report the memory of the machine |
@@ -45,7 +45,33 @@
 //! | 12 | `reboot()` | stop the machine |
 //! | 13 | `format_number(value, buffer, length)` | render a number |
 //! | 14 | `wait(pid)` | wait for a child and return its exit status |
+//! | 40 | `wait_status(pid, buffer, length)` | wait for a child and write the pid and the exit status |
+//! | 15 | `get_pid()` | the process identifier |
+//! | 16 | `get_ppid()` | the identifier of the parent |
+//! | 17 | `getuid()` | the user id of the process |
+//! | 18 | `getgid()` | the group id of the process |
 //! | 19 | `spawn(path, length, arguments, length)` | start a child without waiting |
+//! | 20 | `abi_version(buffer, length)` | the ABI version record |
+//! | 21 | `seek(fd, position)` | move the position of a descriptor |
+//! | 22 | `mkdir(path, length, mode)` | create a directory |
+//! | 23 | `unlink(path, length)` | remove a file |
+//! | 24 | `rmdir(path, length)` | remove an empty directory |
+//! | 25 | `rename(from, from_length, to, to_length)` | rename or move an object |
+//! | 26 | `chmod(path, length, mode)` | change the permissions |
+//! | 27 | `chown(path, length, uid, gid)` | give an object to another user |
+//! | 28 | `dup(fd)` | duplicate a descriptor |
+//! | 29 | `dup2(fd, new_fd)` | make a descriptor stand for another one |
+//! | 30 | `kill(pid)` | stop a process |
+//! | 31 | `dmesg(buffer, length)` | read the log of the kernel |
+//! | 32 | `proc_list(buffer, length)` | list the processes as records |
+//! | 33 | `memory_info(buffer, length)` | the frames of the machine |
+//! | 34 | `truncate(fd, size)` | cut a file |
+//! | 35 | `umount()` | detach the data disk |
+//! | 36 | `mount()` | mount the data disk |
+//! | 37 | `sync()` | write the files back to their medium |
+//! | 38 | `mkfs()` | format the data disk |
+//! | 39 | `setuid(uid, gid)` | give the process another identity |
+//! | 41 | `spawn_stdio(path, path_length, arguments, arguments_length, record)` | start a child whose descriptors 0, 1 and 2 are the files of `record` (`u64::MAX` keeps the console) |
 //!
 //! # The result
 //!
@@ -112,6 +138,18 @@ pub const SYS_FORMAT_NUMBER: u64 = 13;
 /// The number of the `wait` system call.
 pub const SYS_WAIT: u64 = 14;
 
+/// The number of the Phase 9 `wait_status` system call.
+pub const SYS_WAIT_STATUS: u64 = abi::SYS_WAIT_STATUS;
+
+/// The number of the `spawn_stdio` system call.
+pub const SYS_SPAWN_STDIO: u64 = abi::SYS_SPAWN_STDIO;
+
+/// The size of the record of `spawn_stdio`: three little-endian `u64`.
+pub const STDIO_RECORD_SIZE: u64 = 24;
+
+/// The size of the record `wait_status` writes: the pid and the status.
+pub const WAIT_STATUS_SIZE: u64 = 16;
+
 /// The number of the `get_pid` system call.
 pub const SYS_GET_PID: u64 = 15;
 
@@ -129,6 +167,48 @@ pub const SYS_SPAWN: u64 = 19;
 
 /// The number of the native ABI version query.
 pub const SYS_ABI_VERSION: u64 = abi::SYS_ABI_VERSION;
+/// Move the position of a descriptor.
+pub const SYS_SEEK: u64 = 21;
+/// Create a directory.
+pub const SYS_MKDIR: u64 = 22;
+/// Remove a file.
+pub const SYS_UNLINK: u64 = 23;
+/// Remove an empty directory.
+pub const SYS_RMDIR: u64 = 24;
+/// Rename or move an object.
+pub const SYS_RENAME: u64 = 25;
+/// Change the permissions of an object.
+pub const SYS_CHMOD: u64 = 26;
+/// Give an object to another user.
+pub const SYS_CHOWN: u64 = 27;
+/// Duplicate a descriptor.
+pub const SYS_DUP: u64 = 28;
+/// Make a descriptor stand for what another one stands for.
+pub const SYS_DUP2: u64 = 29;
+/// Stop a process.
+pub const SYS_KILL: u64 = 30;
+/// Read the log of the kernel.
+pub const SYS_DMESG: u64 = 31;
+/// List the processes.
+pub const SYS_PROC_LIST: u64 = 32;
+/// The number of frames of the machine.
+pub const SYS_MEMORY_INFO: u64 = 33;
+/// Cut a file.
+pub const SYS_TRUNCATE: u64 = 34;
+/// Detach the data disk.
+pub const SYS_UMOUNT: u64 = 35;
+/// Mount the data disk.
+pub const SYS_MOUNT: u64 = 36;
+/// Write the files back to their medium.
+pub const SYS_SYNC: u64 = 37;
+/// Format the data disk.
+pub const SYS_MKFS: u64 = 38;
+/// Change the identity of the running program.
+pub const SYS_SETUID: u64 = 39;
+
+/// The largest number of file descriptors a process can hold, the three
+/// standard ones included.
+pub const MAX_FDS: usize = crate::process::MAX_FDS;
 
 /// The file descriptor of the console input.
 pub const STDIN: u64 = 0;
@@ -178,6 +258,14 @@ pub mod error {
     pub const UNSUPPORTED: u64 = 10;
     /// The kernel heap could not provide the memory the call needs.
     pub const NO_MEMORY: u64 = 11;
+    /// The filesystem or the disk is busy: a file is open on it.
+    pub const BUSY: u64 = 12;
+    /// The path names a directory, but a file was expected.
+    pub const IS_A_DIRECTORY: u64 = 13;
+    /// The process was stopped by `kill`.
+    pub const KILLED: u64 = 14;
+    /// The number does not name an open descriptor.
+    pub const BAD_FILE_DESCRIPTOR: u64 = 15;
 }
 
 /// The value a system call returns when it fails.
@@ -213,11 +301,32 @@ pub fn handle(frame: &mut InterruptFrame) {
         SYS_REBOOT => shutdown(frame),
         SYS_FORMAT_NUMBER => format_number(frame),
         SYS_WAIT => wait(frame),
+        SYS_WAIT_STATUS => wait_status(frame),
+        SYS_SPAWN_STDIO => spawn_stdio(frame),
         SYS_GET_PID => get_pid(frame),
         SYS_GET_PPID => get_ppid(frame),
         SYS_GETUID => getuid(frame),
         SYS_GETGID => getgid(frame),
         SYS_ABI_VERSION => abi_version(frame),
+        SYS_SEEK => seek(frame),
+        SYS_MKDIR => mkdir(frame),
+        SYS_UNLINK => unlink(frame),
+        SYS_RMDIR => rmdir(frame),
+        SYS_RENAME => rename(frame),
+        SYS_CHMOD => chmod(frame),
+        SYS_CHOWN => chown(frame),
+        SYS_DUP => dup(frame),
+        SYS_DUP2 => dup2(frame),
+        SYS_KILL => kill(frame),
+        SYS_DMESG => dmesg(frame),
+        SYS_PROC_LIST => proc_list(frame),
+        SYS_MEMORY_INFO => memory_info(frame),
+        SYS_TRUNCATE => truncate(frame),
+        SYS_UMOUNT => umount(frame),
+        SYS_MOUNT => mount(frame),
+        SYS_SYNC => sync(frame),
+        SYS_MKFS => mkfs(frame),
+        SYS_SETUID => setuid(frame),
         _ => unknown_syscall(number),
     }
 }
@@ -235,7 +344,15 @@ fn write(frame: &mut InterruptFrame) {
         return;
     }
 
-    if fd == STDOUT || fd == STDERR {
+    let Some(slot) = fd_slot_of(fd) else {
+        frame.rax = failure(error::BAD_FILE_DESCRIPTOR);
+        return;
+    };
+    if slot == crate::process::process::FdSlot::Console {
+        if fd == STDIN {
+            frame.rax = failure(error::BAD_FILE_DESCRIPTOR);
+            return;
+        }
         if let Err(error) = pointer::validate_access(buffer, length, false) {
             report_pointer("write", error);
             frame.rax = failure(error::INVALID_ARGUMENT);
@@ -250,7 +367,7 @@ fn write(frame: &mut InterruptFrame) {
     }
 
     let Some(handle) = handle_of(fd) else {
-        frame.rax = failure(error::INVALID_ARGUMENT);
+        frame.rax = failure(error::BAD_FILE_DESCRIPTOR);
         return;
     };
     if let Err(error) = pointer::validate_access(buffer, length, false) {
@@ -339,30 +456,22 @@ fn open(frame: &mut InterruptFrame) {
         frame.rax = failure(error::UNSUPPORTED);
         return;
     };
-    match process::add_open_handle(pid, handle.raw()) {
-        Ok(()) => frame.rax = handle.raw() as u64 + FIRST_FILE_DESCRIPTOR,
-        Err(process::ProcessResourceError::HandleLimit) => {
+    match process::install_fd(pid, handle.raw()) {
+        Ok(fd) => frame.rax = fd,
+        Err(error) => {
             close_untracked_handle(handle);
-            frame.rax = failure(error::TOO_MANY_OPEN_FILES);
-        }
-        Err(process::ProcessResourceError::ProcessNotFound) => {
-            close_untracked_handle(handle);
-            frame.rax = failure(error::NOT_FOUND);
-        }
-        Err(process::ProcessResourceError::DuplicateHandle) => {
-            close_untracked_handle(handle);
-            frame.rax = failure(error::INVALID_ARGUMENT);
-        }
-        Err(process::ProcessResourceError::HandleNotOwned) => {
-            close_untracked_handle(handle);
-            frame.rax = failure(error::INVALID_ARGUMENT);
+            frame.rax = failure(fd_error_code(error));
         }
     }
 }
 
 /// `read(fd, buffer, length)`: read a line of the console or read a file.
 ///
-/// Returns the number of bytes read.
+/// Returns the number of bytes read. A line of the console that is longer
+/// than the buffer is discarded as a whole; the call then returns
+/// `length + 1`, which no line that fits can produce, and the caller must
+/// not use the buffer. This is how a program tells a line it lost from a
+/// line it read (Phase 10).
 fn read(frame: &mut InterruptFrame) {
     let fd = frame.rdi;
     let buffer = frame.rsi;
@@ -373,7 +482,11 @@ fn read(frame: &mut InterruptFrame) {
         return;
     }
 
-    if fd == STDIN {
+    let Some(slot) = fd_slot_of(fd) else {
+        frame.rax = failure(error::BAD_FILE_DESCRIPTOR);
+        return;
+    };
+    if slot == crate::process::process::FdSlot::Console && fd == STDIN {
         if let Err(error) = pointer::validate_access(buffer, length, true) {
             report_pointer("read", error);
             frame.rax = failure(error::INVALID_ARGUMENT);
@@ -383,6 +496,7 @@ fn read(frame: &mut InterruptFrame) {
         // kernel may write the line into it.
         let bytes = unsafe { core::slice::from_raw_parts_mut(buffer as *mut u8, length as usize) };
         frame.rax = match Console::read_line(bytes) {
+            // An overlong line was discarded: `length + 1` is reported.
             Some(count) => count as u64,
             None => failure(error::IO),
         };
@@ -390,7 +504,7 @@ fn read(frame: &mut InterruptFrame) {
     }
 
     let Some(handle) = handle_of(fd) else {
-        frame.rax = failure(error::INVALID_ARGUMENT);
+        frame.rax = failure(error::BAD_FILE_DESCRIPTOR);
         return;
     };
     if let Err(error) = pointer::validate_access(buffer, length, true) {
@@ -456,29 +570,22 @@ fn getdents(frame: &mut InterruptFrame) {
     frame.rax = count as u64;
 }
 
-/// `close(fd)`: close a file of the filesystem.
+/// `close(fd)`: close a descriptor.
+///
+/// The last descriptor that holds a file description closes it in the
+/// filesystem; a descriptor that was duplicated does not.
 fn close(frame: &mut InterruptFrame) {
     let fd = frame.rdi;
-    let Some(handle) = handle_of(fd) else {
-        frame.rax = failure(error::INVALID_ARGUMENT);
-        return;
-    };
     let Some(pid) = process::current_process() else {
-        frame.rax = failure(error::NOT_FOUND);
+        frame.rax = failure(error::UNSUPPORTED);
         return;
     };
-    match storage::with_filesystem(|fs| fs.close(handle)) {
-        Ok(Ok(())) => match process::remove_open_handle(pid, handle.raw()) {
-            Ok(()) => frame.rax = 0,
-            Err(_) => {
-                unsafe {
-                    serial::write_str("Elvaris kernel: resource: closed handle was not owned\r\n");
-                }
-                frame.rax = failure(error::NOT_FOUND);
-            }
-        },
-        Ok(Err(error)) => frame.rax = failure(fs_error_code(error)),
-        Err(_) => frame.rax = failure(error::NOT_MOUNTED),
+    match process::set_fd(pid, fd, crate::process::process::FdSlot::Closed, None) {
+        Ok(change) => {
+            close_released(&change);
+            frame.rax = 0;
+        }
+        Err(error) => frame.rax = failure(fd_error_code(error)),
     }
 }
 
@@ -743,45 +850,164 @@ fn spawn(frame: &mut InterruptFrame) {
         frame.rax = failure(error::UNSUPPORTED);
         return;
     }
+    frame.rax = match start_child(parent, &path, &arguments, [None, None, None]) {
+        Ok(child) => child.0,
+        Err(code) => failure(code),
+    };
+}
 
-    let prepared = match storage::with_filesystem(|fs| exec::prepare(fs, &path, &arguments)) {
+/// The descriptor of `spawn_stdio` that keeps the console.
+pub const KEEP_CONSOLE: u64 = u64::MAX;
+
+/// `spawn_stdio(path, path_len, arguments, args_len, descriptors)`: start a
+/// child whose standard descriptors 0, 1 and 2 are the descriptors
+/// `descriptors[0..3]` of the caller, or the console when a value is
+/// [`KEEP_CONSOLE`]. `descriptors` is a user range of [`STDIO_RECORD_SIZE`]
+/// bytes holding three little-endian `u64`; it is passed in `r8`.
+///
+/// The descriptors are checked before the child exists: a descriptor the
+/// caller does not hold is `BAD_FILE_DESCRIPTOR`, and a bad pointer or
+/// length is `INVALID_ARGUMENT`. The child gets its own handles of the same
+/// open files, so it shares the position of the file with the caller.
+fn spawn_stdio(frame: &mut InterruptFrame) {
+    let path = match read_text(frame.rdi, frame.rsi) {
+        Ok(path) => path,
+        Err(code) => {
+            frame.rax = failure(code);
+            return;
+        }
+    };
+    let arguments = match read_text(frame.rdx, frame.rcx) {
+        Ok(arguments) => arguments,
+        Err(code) => {
+            frame.rax = failure(code);
+            return;
+        }
+    };
+    let record_address = frame.r8;
+    if let Err(pointer_error) = pointer::validate_access(record_address, STDIO_RECORD_SIZE, false) {
+        report_pointer("spawn_stdio", pointer_error);
+        frame.rax = failure(error::INVALID_ARGUMENT);
+        return;
+    }
+    // SAFETY: the range is mapped and readable from user mode.
+    let record = unsafe {
+        core::slice::from_raw_parts(record_address as *const u8, STDIO_RECORD_SIZE as usize)
+    };
+    let Some(parent) = process::current_process() else {
+        frame.rax = failure(error::UNSUPPORTED);
+        return;
+    };
+    if !process::has_execution_context(parent) {
+        frame.rax = failure(error::UNSUPPORTED);
+        return;
+    }
+    let mut standard = [None, None, None];
+    for (index, value) in record.chunks_exact(8).enumerate() {
+        let requested = u64::from_le_bytes(value.try_into().unwrap_or([0; 8]));
+        if requested == KEEP_CONSOLE {
+            continue;
+        }
+        match process::fd_slot(parent, requested) {
+            Some(slot) => standard[index] = Some(slot),
+            None => {
+                frame.rax = failure(error::BAD_FILE_DESCRIPTOR);
+                return;
+            }
+        }
+    }
+    frame.rax = match start_child(parent, &path, &arguments, standard) {
+        Ok(child) => child.0,
+        Err(code) => failure(code),
+    };
+}
+
+/// Load `path` with the arguments, create the child of `parent` and make it
+/// runnable. `standard` replaces the console descriptors 0, 1 and 2 of the
+/// child; a file descriptor of the parent is shared with the child.
+fn start_child(
+    parent: crate::process::process::ProcessId,
+    path: &str,
+    arguments: &str,
+    standard: [Option<crate::process::process::FdSlot>; 3],
+) -> Result<crate::process::process::ProcessId, u64> {
+    let prepared = match storage::with_filesystem(|fs| exec::prepare(fs, path, arguments)) {
         Ok(Ok(program)) => program,
         Ok(Err(load_error)) => {
             report_load_error("spawn", load_error);
-            frame.rax = failure(load_error_code(load_error));
-            return;
+            return Err(load_error_code(load_error));
         }
-        Err(fs_error) => {
-            frame.rax = failure(fs_error_code(fs_error));
-            return;
+        Err(fs_error) => return Err(fs_error_code(fs_error)),
+    };
+    // Duplicate the file handles of the parent before the child exists, so
+    // a failure leaves the filesystem unchanged.
+    let mut duplicated: [Option<FileHandle>; 3] = [None, None, None];
+    for (index, slot) in standard.iter().enumerate() {
+        let Some(crate::process::process::FdSlot::File(handle)) = slot else {
+            continue;
+        };
+        let source = FileHandle(*handle);
+        match storage::with_filesystem(|fs| fs.duplicate(source)) {
+            Ok(Ok(handle)) => duplicated[index] = Some(handle),
+            Ok(Err(fs_error)) => {
+                close_duplicates(&mut duplicated);
+                return Err(fs_error_code(fs_error));
+            }
+            Err(_) => {
+                close_duplicates(&mut duplicated);
+                return Err(error::NOT_MOUNTED);
+            }
         }
+    }
+    let Some(child) = process::register(path, Some(parent), 0) else {
+        close_duplicates(&mut duplicated);
+        return Err(error::NO_MEMORY);
     };
-    let Some(child) = process::register(&path, Some(parent), 0) else {
-        frame.rax = failure(error::NO_MEMORY);
-        return;
-    };
+    for index in 0..3 {
+        let (slot, handle) = match duplicated[index] {
+            Some(handle) => (crate::process::process::FdSlot::File(handle.raw()), Some(handle.raw())),
+            None => match standard[index] {
+                Some(crate::process::process::FdSlot::Console) => (crate::process::process::FdSlot::Console, None),
+                _ => continue,
+            },
+        };
+        if process::set_fd(child, index as u64, slot, handle).is_err() {
+            close_duplicates(&mut duplicated);
+            process::finish(child, ExitStatus::Pending);
+            process::reap(child);
+            return Err(error::INVALID_ARGUMENT);
+        }
+        duplicated[index] = None;
+    }
     if let Err(load_error) = exec::prepare_process(child, &prepared) {
         report_load_error("spawn", load_error);
         process::finish(child, ExitStatus::Pending);
         process::reap(child);
-        frame.rax = failure(load_error_code(load_error));
-        return;
+        return Err(load_error_code(load_error));
     }
     if !process::transition(child, process::ProcessState::Runnable) {
         process::finish(child, ExitStatus::Pending);
         process::reap(child);
-        frame.rax = failure(error::NO_MEMORY);
-        return;
+        return Err(error::NO_MEMORY);
     }
 
     unsafe {
         serial::write_str("Elvaris kernel: process: spawned: ");
-        serial::write_str(&path);
+        serial::write_str(path);
         serial::write_str(" pid=");
         serial::write_fmt(core::format_args!("{}", child.0));
         serial::write_newline();
     }
-    frame.rax = child.0;
+    Ok(child)
+}
+
+/// Close the handles of a failed `start_child`, and forget them.
+fn close_duplicates(duplicated: &mut [Option<FileHandle>; 3]) {
+    for handle in duplicated.iter_mut() {
+        if let Some(handle) = handle.take() {
+            close_untracked_handle(handle);
+        }
+    }
 }
 
 fn spawn_and_wait(
@@ -872,11 +1098,7 @@ fn wait(frame: &mut InterruptFrame) {
 
     match crate::process::wait(pid) {
         Some((_pid, status)) => {
-            let code = match status {
-                ExitStatus::Exited(c) => c,
-                _ => crate::user::exec::ABNORMAL_EXIT_CODE,
-            };
-            frame.rax = code;
+            frame.rax = wait_code(status) as u64;
         }
         None => {
             let blocked = process::find(parent).is_some_and(|process| {
@@ -890,6 +1112,114 @@ fn wait(frame: &mut InterruptFrame) {
             }
             frame.rax = if blocked { 0 } else { failure(error::NOT_FOUND) };
         }
+    }
+}
+
+/// The status `wait` and `wait_status` report for an exit status. A killed
+/// child reports `-KILLED`; a faulted or rejected child reports
+/// [`exec::ABNORMAL_EXIT_CODE`].
+pub fn wait_code(status: ExitStatus) -> i64 {
+    match status {
+        ExitStatus::Exited(code) => code as i64,
+        ExitStatus::Killed => -(error::KILLED as i64),
+        _ => crate::user::exec::ABNORMAL_EXIT_CODE as i64,
+    }
+}
+
+/// `wait_status(pid, buffer, length)`: wait for a child and report which
+/// child exited.
+///
+/// `pid` is the child to wait for, or zero (or -1) to wait for any child.
+/// On success the kernel writes a record of [`WAIT_STATUS_SIZE`] bytes to the
+/// buffer of the caller: the pid of the reaped child as a little-endian
+/// `u64`, then the exit status as a little-endian `i64` with the meaning of
+/// the result of `wait`. The result of the call is the pid of the child.
+///
+/// The buffer is checked before the caller blocks, so a bad pointer fails
+/// with `INVALID_ARGUMENT` and the caller does not wait. The record is
+/// written only when a child was reaped, never when the call blocks, so a
+/// failed call leaves the buffer unchanged.
+fn wait_status(frame: &mut InterruptFrame) {
+    let pid_arg = frame.rdi;
+    let buffer = frame.rsi;
+    let length = frame.rdx;
+    let pid = if pid_arg == u64::MAX || pid_arg == 0 {
+        None
+    } else {
+        Some(crate::process::process::ProcessId(pid_arg))
+    };
+
+    if length != WAIT_STATUS_SIZE {
+        frame.rax = failure(error::INVALID_ARGUMENT);
+        return;
+    }
+    if let Err(pointer_error) = pointer::validate_access(buffer, WAIT_STATUS_SIZE, true) {
+        report_pointer("wait_status", pointer_error);
+        frame.rax = failure(error::INVALID_ARGUMENT);
+        return;
+    }
+
+    let Some(parent) = process::current_process() else {
+        frame.rax = failure(error::NOT_FOUND);
+        return;
+    };
+    if let Some(target) = pid {
+        let Some(child) = process::find(target) else {
+            frame.rax = failure(error::NOT_FOUND);
+            return;
+        };
+        if child.parent != Some(parent) || target == parent {
+            frame.rax = failure(error::NOT_FOUND);
+            return;
+        }
+    } else if !process::inspect_all().iter().any(|child| child.parent == Some(parent.0)) {
+        frame.rax = failure(error::NOT_FOUND);
+        return;
+    }
+
+    // The record address is kept in the process while it is blocked: the
+    // wake path of the kernel writes the record when the child is reaped.
+    if !process::set_wait_status_buffer(parent, buffer) {
+        frame.rax = failure(error::NOT_FOUND);
+        return;
+    }
+    match crate::process::wait(pid) {
+        Some((child, status)) => {
+            process::clear_wait_status_buffer(parent);
+            // SAFETY: the record fits into the buffer whose pages were
+            // validated as mapped, user accessible and writable.
+            unsafe {
+                write_wait_record(buffer, child.0, wait_code(status));
+            }
+            frame.rax = child.0;
+        }
+        None => {
+            let blocked = process::find(parent).is_some_and(|process| {
+                process.state == process::ProcessState::Waiting
+                    && pid.is_none_or(|target| process.wait_target == Some(target))
+            });
+            if blocked {
+                unsafe {
+                    serial::write_str("Elvaris kernel: process: parent blocked in SYS_WAIT_STATUS\r\n");
+                }
+            } else {
+                process::clear_wait_status_buffer(parent);
+            }
+            frame.rax = if blocked { 0 } else { failure(error::NOT_FOUND) };
+        }
+    }
+}
+
+/// Write the record of `wait_status`: the pid and the status, little-endian.
+///
+/// # Safety
+/// The caller has validated the range of [`WAIT_STATUS_SIZE`] bytes at
+/// `address` as mapped, user accessible and writable.
+pub unsafe fn write_wait_record(address: u64, pid: u64, status: i64) {
+    unsafe {
+        let bytes = core::slice::from_raw_parts_mut(address as *mut u8, WAIT_STATUS_SIZE as usize);
+        bytes[0..8].copy_from_slice(&pid.to_le_bytes());
+        bytes[8..16].copy_from_slice(&status.to_le_bytes());
     }
 }
 
@@ -1049,23 +1379,28 @@ fn report_load_error(call: &str, error: LoadError) {
         serial::write_str("Elvaris kernel: user: ");
         serial::write_str(call);
         serial::write_str(": the program could not be loaded: ");
-        serial::write_str(load_error_description(error));
+        { let description = load_error_description(error); serial::write_str(&description); }
         serial::write_newline();
+    }
+}
+
+/// What the descriptor of the running program stands for.
+fn fd_slot_of(fd: u64) -> Option<crate::process::process::FdSlot> {
+    match process::current_process() {
+        Some(pid) => process::fd_slot(pid, fd),
+        // The program the kernel runs in its own context (the self test of
+        // user mode) has no process table entry: its standard descriptors
+        // are the console, and it has no other descriptor.
+        None => (fd <= STDERR).then_some(crate::process::process::FdSlot::Console),
     }
 }
 
 /// The handle of the filesystem a file descriptor stands for.
 fn handle_of(fd: u64) -> Option<FileHandle> {
-    if fd < FIRST_FILE_DESCRIPTOR {
-        return None;
+    match fd_slot_of(fd)? {
+        crate::process::process::FdSlot::File(handle) => Some(FileHandle(handle)),
+        _ => None,
     }
-    let index = fd - FIRST_FILE_DESCRIPTOR;
-    if index > u32::MAX as u64 {
-        return None;
-    }
-    let handle = FileHandle(index as u32);
-    let pid = process::current_process()?;
-    process::owns_open_handle(pid, handle.raw()).then_some(handle)
 }
 
 fn close_untracked_handle(handle: FileHandle) {
@@ -1088,7 +1423,9 @@ fn open_flags(flags: u64) -> Result<OpenFlags, u64> {
     let write = flags & 0x2 != 0;
     let create = flags & 0x4 != 0;
     let truncate = flags & 0x8 != 0;
-    if flags & !0xF != 0 {
+    let append = flags & 0x10 != 0;
+    let exclusive = flags & 0x20 != 0;
+    if flags & !0x3F != 0 {
         return Err(error::INVALID_ARGUMENT);
     }
     if !read && !write {
@@ -1100,6 +1437,8 @@ fn open_flags(flags: u64) -> Result<OpenFlags, u64> {
         create,
         truncate,
         execute: false,
+        append,
+        exclusive,
     })
 }
 
@@ -1178,6 +1517,616 @@ fn exit_status(outcome: session::Outcome) -> ExitStatus {
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// Files, directories and processes (the native ABI from version 1)
+// ---------------------------------------------------------------------------
+
+/// `seek(fd, offset, whence)`: move the position of a descriptor.
+///
+/// `whence` is 0 (from the start), 1 (from the position) or 2 (from the
+/// end). A negative result is refused. Returns the new position.
+fn seek(frame: &mut InterruptFrame) {
+    let fd = frame.rdi;
+    let offset = frame.rsi as i64;
+    let whence = frame.rdx;
+    let Some(handle) = handle_of(fd) else {
+        frame.rax = failure(error::BAD_FILE_DESCRIPTOR);
+        return;
+    };
+    let result = storage::with_filesystem(|fs| {
+        let base = match whence {
+            0 => Ok(0u64),
+            1 => fs.position(handle),
+            2 => fs.size_of(handle),
+            _ => Err(FsError::InvalidArgument),
+        }?;
+        let position = (base as i128) + (offset as i128);
+        if position < 0 || position > u64::MAX as i128 {
+            return Err(FsError::InvalidArgument);
+        }
+        fs.seek(handle, position as u64)
+    });
+    frame.rax = match result {
+        Ok(Ok(position)) => position,
+        Ok(Err(error)) => failure(fs_error_code(error)),
+        Err(_) => failure(error::NOT_MOUNTED),
+    };
+}
+
+/// `mkdir(path, length, permissions)`: create a directory.
+fn mkdir(frame: &mut InterruptFrame) {
+    let Some(path) = text_argument(frame, "mkdir") else {
+        return;
+    };
+    let permissions = permissions_of(frame.rdx);
+    let result = storage::with_filesystem(|fs| fs.create_dir(&path, permissions));
+    frame.rax = match result {
+        Ok(Ok(())) => 0,
+        Ok(Err(error)) => failure(fs_error_code(error)),
+        Err(_) => failure(error::NOT_MOUNTED),
+    };
+}
+
+/// `unlink(path, length)`: remove a file.
+fn unlink(frame: &mut InterruptFrame) {
+    remove(frame, "unlink", FileType::File);
+}
+
+/// `rmdir(path, length)`: remove an empty directory.
+fn rmdir(frame: &mut InterruptFrame) {
+    remove(frame, "rmdir", FileType::Directory);
+}
+
+/// The body of `unlink` and `rmdir`: the kind of the object decides.
+fn remove(frame: &mut InterruptFrame, call: &'static str, kind: FileType) {
+    let Some(path) = text_argument(frame, call) else {
+        return;
+    };
+    let result = storage::with_filesystem(|fs| {
+        let metadata = fs.stat(&path)?;
+        match (kind, metadata.file_type) {
+            (FileType::File, FileType::Directory) => Err(FsError::IsADirectory),
+            (FileType::Directory, FileType::File) => Err(FsError::NotADirectory),
+            _ => fs.delete(&path),
+        }
+    });
+    frame.rax = match result {
+        Ok(Ok(())) => 0,
+        Ok(Err(error)) => failure(fs_error_code(error)),
+        Err(_) => failure(error::NOT_MOUNTED),
+    };
+}
+
+/// `rename(from, from_length, to, to_length)`: rename or move an object.
+fn rename(frame: &mut InterruptFrame) {
+    let from = match read_text(frame.rdi, frame.rsi) {
+        Ok(from) => from,
+        Err(code) => {
+            frame.rax = failure(code);
+            return;
+        }
+    };
+    let to = match read_text(frame.rdx, frame.rcx) {
+        Ok(to) => to,
+        Err(code) => {
+            frame.rax = failure(code);
+            return;
+        }
+    };
+    let result = storage::with_filesystem(|fs| fs.rename(&from, &to));
+    frame.rax = match result {
+        Ok(Ok(())) => 0,
+        Ok(Err(error)) => failure(fs_error_code(error)),
+        Err(_) => failure(error::NOT_MOUNTED),
+    };
+}
+
+/// `chmod(path, length, permissions)`: change the permissions of an object.
+///
+/// Only the owner of the object, and the owner of the machine, may do it.
+fn chmod(frame: &mut InterruptFrame) {
+    let Some(path) = text_argument(frame, "chmod") else {
+        return;
+    };
+    let permissions = permissions_of(frame.rdx);
+    let result = storage::with_filesystem(|fs| fs.set_permissions(&path, permissions));
+    frame.rax = match result {
+        Ok(Ok(())) => 0,
+        Ok(Err(error)) => failure(fs_error_code(error)),
+        Err(_) => failure(error::NOT_MOUNTED),
+    };
+}
+
+/// `chown(path, length, uid, gid)`: give an object to another user.
+///
+/// Only the owner of the machine may do it. A group of zero means the group
+/// of the user.
+fn chown(frame: &mut InterruptFrame) {
+    let Some(path) = text_argument(frame, "chown") else {
+        return;
+    };
+    if !is_root() {
+        frame.rax = failure(error::PERMISSION_DENIED);
+        return;
+    }
+    let uid = frame.rdx;
+    let gid = if frame.rcx == 0 { frame.rdx } else { frame.rcx };
+    if uid > u32::MAX as u64 || gid > u32::MAX as u64 {
+        frame.rax = failure(error::INVALID_ARGUMENT);
+        return;
+    }
+    let result =
+        storage::with_filesystem(|fs| fs.set_owner(&path, uid as u32, gid as u32));
+    frame.rax = match result {
+        Ok(Ok(())) => 0,
+        Ok(Err(error)) => failure(fs_error_code(error)),
+        Err(_) => failure(error::NOT_MOUNTED),
+    };
+}
+
+/// `truncate(path, length, size)`: cut a file, or grow it with zeros.
+fn truncate(frame: &mut InterruptFrame) {
+    let Some(path) = text_argument(frame, "truncate") else {
+        return;
+    };
+    let size = frame.rdx;
+    let flags = OpenFlags {
+        write: true,
+        ..OpenFlags::write()
+    };
+    let result = storage::with_filesystem(|fs| match fs.open(&path, flags) {
+        Ok(handle) => {
+            let result = fs.truncate(handle, size);
+            let _ = fs.close(handle);
+            result
+        }
+        Err(error) => Err(error),
+    });
+    frame.rax = match result {
+        Ok(Ok(())) => 0,
+        Ok(Err(error)) => failure(fs_error_code(error)),
+        Err(_) => failure(error::NOT_MOUNTED),
+    };
+}
+
+/// `dup(fd)`: duplicate a descriptor. The two descriptors share the
+/// position in the file.
+fn dup(frame: &mut InterruptFrame) {
+    let fd = frame.rdi;
+    let Some(pid) = process::current_process() else {
+        frame.rax = failure(error::UNSUPPORTED);
+        return;
+    };
+    let Some(slot) = process::fd_slot(pid, fd) else {
+        frame.rax = failure(error::BAD_FILE_DESCRIPTOR);
+        return;
+    };
+    let result = match slot {
+        crate::process::process::FdSlot::Console => process::install_console_fd(pid)
+            .map_err(|_| error::TOO_MANY_OPEN_FILES),
+        crate::process::process::FdSlot::File(handle) => {
+            let duplicated = match storage::with_filesystem(|fs| {
+                fs.duplicate(FileHandle(handle))
+            }) {
+                Ok(Ok(handle)) => handle,
+                Ok(Err(error)) => {
+                    frame.rax = failure(fs_error_code(error));
+                    return;
+                }
+                Err(_) => {
+                    frame.rax = failure(error::NOT_MOUNTED);
+                    return;
+                }
+            };
+            match process::install_fd(pid, duplicated.raw()) {
+                Ok(new_fd) => Ok(new_fd),
+                Err(_) => {
+                    close_untracked_handle(duplicated);
+                    Err(error::TOO_MANY_OPEN_FILES)
+                }
+            }
+        }
+        crate::process::process::FdSlot::Closed => Err(error::BAD_FILE_DESCRIPTOR),
+    };
+    frame.rax = match result {
+        Ok(fd) => fd,
+        Err(code) => failure(code),
+    };
+}
+
+/// `dup2(fd, new_fd)`: make `new_fd` stand for what `fd` stands for.
+///
+/// The descriptor is how the shell redirects the output of a program.
+fn dup2(frame: &mut InterruptFrame) {
+    let fd = frame.rdi;
+    let new_fd = frame.rsi;
+    let Some(pid) = process::current_process() else {
+        frame.rax = failure(error::UNSUPPORTED);
+        return;
+    };
+    if new_fd >= MAX_FDS as u64 {
+        frame.rax = failure(error::INVALID_ARGUMENT);
+        return;
+    }
+    let Some(slot) = process::fd_slot(pid, fd) else {
+        frame.rax = failure(error::BAD_FILE_DESCRIPTOR);
+        return;
+    };
+    if fd == new_fd {
+        frame.rax = new_fd;
+        return;
+    }
+    let result = match slot {
+        crate::process::process::FdSlot::Console => process::set_fd(
+            pid,
+            new_fd,
+            crate::process::process::FdSlot::Console,
+            None,
+        )
+        .map(|change| {
+            close_released(&change);
+            new_fd
+        })
+        .map_err(fd_error_code),
+        crate::process::process::FdSlot::File(handle) => {
+            let duplicated = match storage::with_filesystem(|fs| {
+                fs.duplicate(FileHandle(handle))
+            }) {
+                Ok(Ok(handle)) => handle,
+                Ok(Err(error)) => {
+                    frame.rax = failure(fs_error_code(error));
+                    return;
+                }
+                Err(_) => {
+                    frame.rax = failure(error::NOT_MOUNTED);
+                    return;
+                }
+            };
+            let result = process::set_fd(
+                pid,
+                new_fd,
+                crate::process::process::FdSlot::File(duplicated.raw()),
+                Some(duplicated.raw()),
+            );
+            match result {
+                Ok(change) => {
+                    close_released(&change);
+                    Ok(new_fd)
+                }
+                Err(error) => {
+                    close_untracked_handle(duplicated);
+                    Err(fd_error_code(error))
+                }
+            }
+        }
+        crate::process::process::FdSlot::Closed => Err(error::BAD_FILE_DESCRIPTOR),
+    };
+    frame.rax = match result {
+        Ok(fd) => fd,
+        Err(code) => failure(code),
+    };
+}
+
+/// `kill(pid)`: stop a process.
+///
+/// The owner of the machine may stop any process; a user may stop the
+/// processes that have its identity. A process cannot stop itself.
+fn kill(frame: &mut InterruptFrame) {
+    let target = crate::process::process::ProcessId(frame.rdi);
+    let Some(caller) = process::current_process() else {
+        frame.rax = failure(error::UNSUPPORTED);
+        return;
+    };
+    if target == caller {
+        frame.rax = failure(error::INVALID_ARGUMENT);
+        return;
+    }
+    let Some(victim) = process::find(target) else {
+        frame.rax = failure(error::NOT_FOUND);
+        return;
+    };
+    let root = is_root();
+    if !root && process::current_identity().is_none_or(|(uid, _)| uid != victim.security.uid) {
+        frame.rax = failure(error::PERMISSION_DENIED);
+        return;
+    }
+    if matches!(
+        victim.state,
+        process::ProcessState::Exited | process::ProcessState::Faulted | process::ProcessState::Reaped
+    ) {
+        frame.rax = failure(error::NOT_FOUND);
+        return;
+    }
+    unsafe {
+        serial::write_str("Elvaris kernel: process: killed: pid=");
+        serial::write_fmt(core::format_args!("{} name={}\r\n", target.0, victim.name));
+    }
+    process::terminate(target, ExitStatus::Killed);
+    frame.rax = 0;
+}
+
+/// `dmesg(buffer, length)`: copy the newest bytes of the log of the kernel
+/// into the buffer of the program.
+fn dmesg(frame: &mut InterruptFrame) {
+    let buffer = frame.rdi;
+    let length = frame.rsi;
+    if length == 0 || length > MAX_WRITE_LENGTH {
+        frame.rax = failure(error::INVALID_ARGUMENT);
+        return;
+    }
+    if let Err(error) = pointer::validate_access(buffer, length, true) {
+        report_pointer("dmesg", error);
+        frame.rax = failure(error::INVALID_ARGUMENT);
+        return;
+    }
+    // SAFETY: the pages of the buffer are mapped and writable, and the
+    // number of bytes that are written is the length of the buffer.
+    let bytes = unsafe { core::slice::from_raw_parts_mut(buffer as *mut u8, length as usize) };
+    let count = serial::read_log(bytes);
+    frame.rax = count as u64;
+}
+
+/// `proc_list(buffer, length)`: write the processes of the machine.
+///
+/// Every record is 64 bytes: the identifier of the process, the identifier
+/// of its parent, the identifier of its user, its state, the length of its
+/// name and the name (at most 31 bytes).
+fn proc_list(frame: &mut InterruptFrame) {
+    const RECORD: u64 = 64;
+    const NAME_MAX: usize = 31;
+    let buffer = frame.rdi;
+    let length = frame.rsi;
+    if length == 0 || length > MAX_WRITE_LENGTH {
+        frame.rax = failure(error::INVALID_ARGUMENT);
+        return;
+    }
+    if let Err(error) = pointer::validate_access(buffer, length, true) {
+        report_pointer("proc_list", error);
+        frame.rax = failure(error::INVALID_ARGUMENT);
+        return;
+    }
+    let processes = match process::current_process() {
+        Some(caller) => match process::inspect_all_for(caller) {
+            Ok(processes) => processes,
+            Err(_) => {
+                frame.rax = failure(error::NOT_FOUND);
+                return;
+            }
+        },
+        None => process::inspect_all(),
+    };
+    // SAFETY: the pages of the buffer are mapped and writable, and the
+    // number of bytes that are written never exceeds the length.
+    let bytes = unsafe { core::slice::from_raw_parts_mut(buffer as *mut u8, length as usize) };
+    let mut written = 0usize;
+    for process in processes.iter() {
+        if written + RECORD as usize > bytes.len() {
+            break;
+        }
+        let record = &mut bytes[written..written + RECORD as usize];
+        record.fill(0);
+        let name = process.name.as_bytes();
+        let name_length = name.len().min(NAME_MAX);
+        record[0..8].copy_from_slice(&process.pid.to_le_bytes());
+        record[8..16].copy_from_slice(&process.parent.unwrap_or(0).to_le_bytes());
+        record[16..24].copy_from_slice(&process.uid.to_le_bytes());
+        record[24..32].copy_from_slice(&state_code(process.state).to_le_bytes());
+        record[32] = name_length as u8;
+        record[33..33 + name_length].copy_from_slice(&name[..name_length]);
+        written += RECORD as usize;
+    }
+    frame.rax = written as u64;
+}
+
+/// The number of the state of a process, as `proc_list` reports it.
+fn state_code(state: &str) -> u64 {
+    match state {
+        "created" => 0,
+        "runnable" => 1,
+        "running" => 2,
+        "waiting" => 3,
+        "exited" => 4,
+        "faulted" => 5,
+        "reaped" => 6,
+        _ => 7,
+    }
+}
+
+/// `memory_info(buffer, length)`: write the number of frames of the
+/// machine: the total, the used and the free ones, as three numbers of 64
+/// bits.
+fn memory_info(frame: &mut InterruptFrame) {
+    const SIZE: u64 = 24;
+    let buffer = frame.rdi;
+    let length = frame.rsi;
+    if length < SIZE || length > MAX_WRITE_LENGTH {
+        frame.rax = failure(error::INVALID_ARGUMENT);
+        return;
+    }
+    if let Err(error) = pointer::validate_access(buffer, SIZE, true) {
+        report_pointer("memory_info", error);
+        frame.rax = failure(error::INVALID_ARGUMENT);
+        return;
+    }
+    // SAFETY: the pages of the buffer are mapped and writable, and the
+    // buffer holds at least the record.
+    let bytes = unsafe { core::slice::from_raw_parts_mut(buffer as *mut u8, SIZE as usize) };
+    bytes[0..8].copy_from_slice(&sysinfo::total_frames().to_le_bytes());
+    bytes[8..16].copy_from_slice(&sysinfo::used_frames().to_le_bytes());
+    bytes[16..24].copy_from_slice(&sysinfo::free_frames().to_le_bytes());
+    frame.rax = 0;
+}
+
+/// `sync()`: write the files of the machine back to their medium.
+fn sync(frame: &mut InterruptFrame) {
+    frame.rax = match storage::sync() {
+        Ok(()) => 0,
+        Err(error) => failure(fs_error_code(error)),
+    };
+}
+
+/// `umount(path, length)`: write the files back and detach the data disk.
+///
+/// Only the owner of the machine may do it.
+fn umount(frame: &mut InterruptFrame) {
+    let Some(path) = text_argument(frame, "umount") else {
+        return;
+    };
+    if !is_root() {
+        frame.rax = failure(error::PERMISSION_DENIED);
+        return;
+    }
+    if path != "/" && path != "data" && path != "/data" {
+        frame.rax = failure(error::INVALID_ARGUMENT);
+        return;
+    }
+    if process::open_handles_of_current().is_some_and(|count| count > 0) {
+        frame.rax = failure(error::BUSY);
+        return;
+    }
+    frame.rax = match storage::unmount_root() {
+        Ok(()) => 0,
+        Err(error) => failure(fs_error_code(error)),
+    };
+}
+
+/// `mount(path, length)`: mount the data disk on the root.
+///
+/// Only the owner of the machine may do it.
+fn mount(frame: &mut InterruptFrame) {
+    let Some(path) = text_argument(frame, "mount") else {
+        return;
+    };
+    if !is_root() {
+        frame.rax = failure(error::PERMISSION_DENIED);
+        return;
+    }
+    if path != "/" && path != "data" && path != "/data" {
+        frame.rax = failure(error::INVALID_ARGUMENT);
+        return;
+    }
+    if process::open_handles_of_current().is_some_and(|count| count > 0) {
+        frame.rax = failure(error::BUSY);
+        return;
+    }
+    frame.rax = match storage::mount_root() {
+        Ok(()) => 0,
+        Err(error) => failure(fs_error_code(error)),
+    };
+}
+
+/// `mkfs()`: format the data disk and mount the root on it.
+///
+/// The old files of the disk are discarded. Only the owner of the machine
+/// may do it.
+fn mkfs(frame: &mut InterruptFrame) {
+    if !is_root() {
+        frame.rax = failure(error::PERMISSION_DENIED);
+        return;
+    }
+    if process::open_handles_of_current().is_some_and(|count| count > 0) {
+        frame.rax = failure(error::BUSY);
+        return;
+    }
+    let now = crate::cpu::timer::timer_ticks();
+    frame.rax = match storage::format_root(now) {
+        Ok(()) => 0,
+        Err(error) => failure(fs_error_code(error)),
+    };
+}
+
+/// `setuid(uid, gid)`: give the running program another identity.
+///
+/// Only the owner of the machine may do it, and a program that gave up its
+/// identity cannot get it back.
+fn setuid(frame: &mut InterruptFrame) {
+    let uid = frame.rdi;
+    let gid = if frame.rsi == 0 { frame.rdi } else { frame.rsi };
+    let Some(pid) = process::current_process() else {
+        frame.rax = failure(error::UNSUPPORTED);
+        return;
+    };
+    if !is_root() {
+        frame.rax = failure(error::PERMISSION_DENIED);
+        return;
+    }
+    if uid > u32::MAX as u64 || gid > u32::MAX as u64 {
+        frame.rax = failure(error::INVALID_ARGUMENT);
+        return;
+    }
+    if !process::set_identity(pid, uid, gid) {
+        frame.rax = failure(error::NOT_FOUND);
+        return;
+    }
+    frame.rax = 0;
+}
+
+/// Whether the program that is running now is the owner of the machine.
+fn is_root() -> bool {
+    process::current_identity().map_or(true, |(uid, _)| uid == crate::security::ROOT_UID)
+}
+
+/// The permissions of a mode: read (1), write (2) and execute (4), for
+/// the user that calls.
+fn permissions_of(mode: u64) -> crate::fs::Permissions {
+    if mode & !0x7 != 0 {
+        return crate::fs::Permissions::owner_only();
+    }
+    crate::fs::Permissions {
+        owner: current_owner(),
+        read: mode & 1 != 0,
+        write: mode & 2 != 0,
+        execute: mode & 4 != 0,
+        world_read: false,
+        world_write: false,
+        world_execute: false,
+    }
+}
+
+/// The owner of the objects that the program that runs now creates.
+fn current_owner() -> crate::fs::Owner {
+    match process::current_identity() {
+        Some((0, _)) | None => crate::fs::Owner::System,
+        Some((uid, _)) => crate::fs::Owner::User(uid),
+    }
+}
+
+/// Read the path that a call takes as its first two arguments.
+fn text_argument(frame: &mut InterruptFrame, call: &'static str) -> Option<alloc::string::String> {
+    match read_text(frame.rdi, frame.rsi) {
+        Ok(text) => {
+            if text.is_empty() {
+                frame.rax = failure(error::INVALID_ARGUMENT);
+                return None;
+            }
+            let _ = call;
+            Some(text)
+        }
+        Err(code) => {
+            frame.rax = failure(code);
+            None
+        }
+    }
+}
+
+/// Close the handles that a change of a descriptor released.
+fn close_released(change: &process::FdChange) {
+    for handle in change.handles() {
+        close_untracked_handle(FileHandle(*handle));
+    }
+}
+
+/// The error a change of a descriptor reports.
+fn fd_error_code(error: process::FdError) -> u64 {
+    match error {
+        process::FdError::ProcessNotFound => error::NOT_FOUND,
+        process::FdError::InvalidDescriptor => error::BAD_FILE_DESCRIPTOR,
+        process::FdError::HandleLimit => error::TOO_MANY_OPEN_FILES,
+        process::FdError::DuplicateHandle => error::INVALID_ARGUMENT,
+    }
+}
+
 /// The number of the error the filesystem reports.
 fn fs_error_code(error: FsError) -> u64 {
     match error {
@@ -1187,12 +2136,15 @@ fn fs_error_code(error: FsError) -> u64 {
         FsError::IoError => error::IO,
         FsError::AlreadyExists => error::ALREADY_EXISTS,
         FsError::NotADirectory => error::NOT_A_DIRECTORY,
-        FsError::IsADirectory => error::INVALID_ARGUMENT,
+        FsError::IsADirectory => error::IS_A_DIRECTORY,
         FsError::NotEmpty => error::NOT_EMPTY,
         FsError::TooManyOpenFiles => error::TOO_MANY_OPEN_FILES,
         FsError::InvalidArgument => error::INVALID_ARGUMENT,
         FsError::NotMounted => error::NOT_MOUNTED,
         FsError::Unsupported => error::UNSUPPORTED,
+        FsError::NotFormatted | FsError::Corrupt => error::IO,
+        FsError::ReadOnly => error::PERMISSION_DENIED,
+        FsError::Full => error::NO_MEMORY,
     }
 }
 
@@ -1214,7 +2166,7 @@ fn load_error_code(error: LoadError) -> u64 {
 }
 
 /// A short description of the error the loader reports.
-fn load_error_description(error: LoadError) -> &'static str {
+fn load_error_description(error: LoadError) -> alloc::string::String {
     exec::load_error_description(error)
 }
 
@@ -1246,4 +2198,3 @@ pub fn refused_call(call: &str) -> ! {
 
 /// Native API version constants retained as compatibility exports.
 pub use super::abi::{ABI_VERSION, NATIVE_API_MAJOR, NATIVE_API_MINOR, NATIVE_API_PATCH};
-

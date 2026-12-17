@@ -32,7 +32,37 @@ The current values are:
 
 ## Process calls
 
-The process lifecycle calls are native operations with documented ownership and
+### 40 `wait_status` (Phase 9)
+
+`wait_status(pid, buffer, length)`: wait for a child and write its
+identifier and its exit status into `buffer` as two little-endian `u64`
+values (16 bytes). `pid` 0 waits for any child. A buffer that is not 16
+bytes or that is not a writable user range returns `INVALID_ARGUMENT`. A
+process with no child returns `NOT_FOUND`; a child that the caller cannot
+wait for returns `NOT_FOUND`.
+
+### 41 `spawn_stdio` (Phase 10)
+
+`spawn_stdio(path, path_length, arguments, arguments_length, record)`:
+start a child whose descriptors 0, 1 and 2 are taken from the 24-byte
+`record` of three little-endian `u64` values (`R8` points at it; the value
+`u64::MAX` keeps the console). The record is validated (pointer and
+length) before anything happens; an unknown descriptor returns
+`INVALID_ARGUMENT`, a descriptor that the caller does not hold returns
+`INVALID_ARGUMENT`, and no child is created in that case. The kernel
+duplicates the filesystem handle of the parent for each descriptor before
+the child exists, so a failure leaves the filesystem unchanged. A child
+gets its own handles, which share the description (and therefore the
+position in the file) with the descriptors of the parent. `spawn` (38) is
+the same call with the three descriptors on the console.
+
+`dup` of a console descriptor gives the lowest free descriptor of the
+process (never replaces an existing one); `dup` of a file gives a new
+handle that shares the description.
+
+## Process lifecycle
+
+The process lifecycle calls (`spawn`, `exec`, `wait`) are native operations with documented ownership and
 blocking behavior: `spawn`, `exec`, `wait`, `get_pid`, and `get_ppid`. A child
 has its own process resources, and an active child wait blocks according to the
 scheduler contract rather than returning an invented status.

@@ -136,7 +136,10 @@ pub fn load_program(mapper: &mut Mapper) -> Result<(), UserError> {
 
     // The code page becomes read-only: the program may read it and run it,
     // but it cannot write to it.
-    mapper.update_flags(address::USER_CODE_BASE, USER_CODE_FLAGS)?;
+    for index in 0..address::USER_CODE_PAGES {
+        let page = address::USER_CODE_BASE + (index as u64) * crate::vmm::page_table::PAGE_SIZE;
+        mapper.update_flags(page, USER_CODE_FLAGS)?;
+    }
 
     Ok(())
 }
@@ -199,7 +202,7 @@ pub fn start_userland() -> Result<Outcome, UserError> {
                     serial::write_str(
                         "Elvaris kernel: user: the first program could not be read: ",
                     );
-                    serial::write_str(exec::load_error_description(error));
+                    { let description = exec::load_error_description(error); serial::write_str(&description); }
                     serial::write_newline();
                 }
                 return Err(UserError::ProgramNotFound);
@@ -215,6 +218,7 @@ pub fn start_userland() -> Result<Outcome, UserError> {
     }
 
     let resource_baseline = userland_resource_baseline();
+    report_userland_resource_baseline("before", resource_baseline);
     let Some(pid) = crate::process::register(INIT_PROGRAM, None, 0) else {
         return Err(UserError::ProcessTableFull);
     };
@@ -225,6 +229,7 @@ pub fn start_userland() -> Result<Outcome, UserError> {
         Ok(result) => {
             crate::process::finish(pid, exit_status(result.outcome));
             crate::process::reap(pid);
+            reap_leftover_processes();
             verify_userland_resource_baseline(resource_baseline);
             unsafe {
                 serial::write_str("Elvaris kernel: user: the userland ended: outcome=");
@@ -241,10 +246,28 @@ pub fn start_userland() -> Result<Outcome, UserError> {
             verify_userland_resource_baseline(resource_baseline);
             unsafe {
                 serial::write_str("Elvaris kernel: user: the userland could not run: ");
-                serial::write_str(exec::load_error_description(error));
+                { let description = exec::load_error_description(error); serial::write_str(&description); }
                 serial::write_newline();
             }
             Err(UserError::ProgramNotFound)
+        }
+    }
+}
+
+/// Reap every process that is still in the table when the userland ends.
+///
+/// When init ends, no process runs any more. Orphaned children of init are
+/// given to init while the userland runs; a process that is still in the
+/// table here has no parent that could wait for it. Reaping it releases its
+/// pages, frames and handles, and restores the resource baseline.
+fn reap_leftover_processes() {
+    for pid in crate::process::pids() {
+        if crate::process::reap(pid) {
+            unsafe {
+                serial::write_str("Elvaris kernel: process: reaped orphan pid=");
+                serial::write_fmt(core::format_args!("{}", pid.0));
+                serial::write_newline();
+            }
         }
     }
 }
@@ -278,9 +301,20 @@ fn userland_resource_baseline() -> UserlandResourceBaseline {
     }
 }
 
+fn report_userland_resource_baseline(label: &str, snapshot: UserlandResourceBaseline) {
+    unsafe {
+        serial::write_str("Elvaris kernel: resource: userland ");
+        serial::write_str(label);
+        serial::write_str("=");
+        serial::write_fmt(core::format_args!("{:?}", snapshot));
+        serial::write_newline();
+    }
+}
+
 fn verify_userland_resource_baseline(expected: UserlandResourceBaseline) {
     crate::process::release_deferred_kernel_stacks();
     let actual = userland_resource_baseline();
+    report_userland_resource_baseline("after", actual);
     // The process table's backing Vec may retain capacity after the last
     // process is removed. The resulting global heap usage is not process-owned
     // and is explicitly excluded from ResourceSnapshot ownership accounting.

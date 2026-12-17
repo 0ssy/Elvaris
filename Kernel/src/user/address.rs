@@ -11,10 +11,12 @@
 #![allow(dead_code)]
 //!
 //! ```text
-//!  0x0000_0080_0000_0000  user code      1 page   read + execute
-//!  0x0000_0080_0000_1000  user data      1 page   read + write, no execute
-//!  0x0000_0080_0000_2000  user stack     4 pages  read + write, no execute
-//!  0x0000_0080_0000_6000  end of the user address space
+//!  0x0000_0080_0000_0000  user code     16 pages  read + execute
+//!  0x0000_0080_0000_10000 user data      8 pages  read + write, no execute
+//!  (the first 4 pages of the data region hold the arguments of the program;
+//!   the last 4 pages hold the data and the zeroed memory of the program)
+//!  0x0000_0080_0000_18000 user stack     8 pages  read + write, no execute
+//!  0x0000_0080_0000_20000 end of the user address space
 //! ```
 //!
 //! Everything below the window is left alone. The first page of the address
@@ -30,25 +32,31 @@ pub const USER_ADDRESS_SPACE_START: u64 = 0x0000_0080_0000_0000;
 ///
 /// The window is exclusive: an address equal to this value belongs to the
 /// kernel, not to the user program.
-pub const USER_ADDRESS_SPACE_END: u64 = 0x0000_0080_0000_6000;
+pub const USER_ADDRESS_SPACE_END: u64 = USER_CODE_BASE + 0x0000_0000_20000;
 
 /// Base address of the user code page.
 pub const USER_CODE_BASE: u64 = USER_ADDRESS_SPACE_START;
 
 /// Number of pages of user code.
-pub const USER_CODE_PAGES: usize = 1;
+pub const USER_CODE_PAGES: usize = 16;
 
 /// Base address of the user data page.
-pub const USER_DATA_BASE: u64 = 0x0000_0080_0000_1000;
+pub const USER_DATA_BASE: u64 = USER_CODE_BASE + USER_CODE_PAGES as u64 * PAGE_SIZE;
+
+/// Number of pages of the data region that hold the arguments.
+pub const USER_ARGUMENTS_PAGES: usize = 4;
+
+/// The first page of the data region that holds the data of the program.
+pub const USER_PROGRAM_DATA_FIRST_PAGE: usize = USER_ARGUMENTS_PAGES;
 
 /// Number of pages of user data.
-pub const USER_DATA_PAGES: usize = 1;
+pub const USER_DATA_PAGES: usize = 8;
 
 /// Base address of the user stack.
-pub const USER_STACK_BASE: u64 = 0x0000_0080_0000_2000;
+pub const USER_STACK_BASE: u64 = USER_DATA_BASE + USER_DATA_PAGES as u64 * PAGE_SIZE;
 
 /// Number of pages of the user stack.
-pub const USER_STACK_PAGES: usize = 4;
+pub const USER_STACK_PAGES: usize = 8;
 
 /// Top of the user stack.
 ///

@@ -129,9 +129,14 @@ pub fn write_to(output: &mut impl Output, bytes: &[u8]) {
 
 /// Read a line from a source into a buffer, echoing what is read.
 ///
-/// The line ends at the newline, at the end of the buffer, or at the end of
-/// the input. The newline is not part of the result, and the buffer is not
-/// terminated: the length tells the caller where the line ends.
+/// The line ends at the newline or at the end of the input. The newline is
+/// not part of the result, and the buffer is not terminated: the length
+/// tells the caller where the line ends.
+///
+/// A line that is longer than the buffer is discarded as a whole: the
+/// characters that fit were echoed as they were typed, the others are not
+/// echoed, and the function returns `buffer.len() + 1`, which no line that
+/// fits can produce. The caller must not use the buffer in that case.
 ///
 /// The carriage return is ignored, so that a terminal that sends both does
 /// not produce an empty line. The backspace and the delete character remove
@@ -146,11 +151,15 @@ pub fn read_line_from(
     buffer: &mut [u8],
 ) -> Option<usize> {
     let mut length = 0usize;
+    let mut discarded = 0usize;
     loop {
         let byte = match input.read_byte() {
             Some(byte) => byte,
             None => {
                 if input.is_exhausted() {
+                    if discarded > 0 {
+                        return Some(buffer.len() + 1);
+                    }
                     return None;
                 }
                 // The source has nothing at the moment: the console waits
@@ -161,9 +170,16 @@ pub fn read_line_from(
         };
         match byte {
             b'\r' => continue,
-            b'\n' => return Some(length),
+            b'\n' => {
+                if discarded > 0 {
+                    return Some(buffer.len() + 1);
+                }
+                return Some(length);
+            }
             0x08 | 0x7F => {
-                if length > 0 {
+                if discarded > 0 {
+                    discarded -= 1;
+                } else if length > 0 {
                     length -= 1;
                     output.write(b"\x08 \x08");
                 }
@@ -174,6 +190,8 @@ pub fn read_line_from(
                     buffer[length] = byte;
                     length += 1;
                     output.write(&[byte]);
+                } else {
+                    discarded += 1;
                 }
             }
         }
@@ -248,6 +266,41 @@ mod tests {
     }
 
     #[test]
+    fn a_line_longer_than_the_buffer_is_discarded_as_a_whole() {
+        let mut source = FakeSource::new(b"abcdefghij\n");
+        let mut output = FakeOutput::default();
+        let mut buffer = [0u8; 8];
+
+        let length = read_line_from(&mut source, &mut output, &mut buffer).expect("a line is read");
+        assert_eq!(length, buffer.len() + 1, "an overlong line reports buffer.len() + 1");
+        assert_eq!(&output.bytes, b"abcdefgh", "only the characters that fit are echoed");
+
+        // The next line is read normally.
+        let mut source = FakeSource::new(b"abcdefghij\nabc\n");
+        let mut output = FakeOutput::default();
+        let first = read_line_from(&mut source, &mut output, &mut buffer).expect("a line is read");
+        let second = read_line_from(&mut source, &mut output, &mut buffer).expect("a line is read");
+        assert_eq!(first, buffer.len() + 1);
+        assert_eq!(second, 3);
+        assert_eq!(&buffer[..3], b"abc");
+    }
+
+    #[test]
+    fn a_backspace_can_undo_discarded_characters() {
+        let mut source = FakeSource::new(b"abcdefghij\x08\n");
+        let mut output = FakeOutput::default();
+        let mut buffer = [0u8; 8];
+        let length = read_line_from(&mut source, &mut output, &mut buffer).expect("a line is read");
+        assert_eq!(length, buffer.len() + 1, "nine characters are still too many");
+
+        let mut source = FakeSource::new(b"abcdefghi\x08\x08\n");
+        let mut output = FakeOutput::default();
+        let length = read_line_from(&mut source, &mut output, &mut buffer).expect("a line is read");
+        assert_eq!(length, 7);
+        assert_eq!(&buffer[..7], b"abcdefg");
+    }
+
+    #[test]
     fn the_backspace_removes_the_last_character() {
         let mut source = FakeSource::new(b"helloX\x08\n");
         let mut output = FakeOutput::default();
@@ -258,14 +311,13 @@ mod tests {
     }
 
     #[test]
-    fn a_line_that_does_not_fit_is_cut() {
+    fn a_line_that_does_not_fit_is_discarded() {
         let mut source = FakeSource::new(b"abcdef\n");
         let mut output = FakeOutput::default();
         let mut buffer = [0u8; 3];
 
         let length = read_line_from(&mut source, &mut output, &mut buffer).expect("a line is read");
-        assert_eq!(length, 3);
-        assert_eq!(&buffer[..length], b"abc");
+        assert_eq!(length, 4, "the caller learns that the line was lost");
     }
 
     #[test]

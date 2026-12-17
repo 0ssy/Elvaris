@@ -60,8 +60,10 @@ fn page_size_constant() {
 }
 
 #[test]
-fn flag_validation_rejects_huge_page() {
-    assert!(MapFlags::validate(entry_flags::HUGE_PAGE).is_err());
+fn flag_validation_accepts_pat_for_uncached_4k_pages() {
+    // Bit 7 is PAT in a 4 KiB leaf entry, not the huge-page selector used
+    // by PD and PDPT entries.
+    assert!(MapFlags::validate(entry_flags::PRESENT | entry_flags::PAT).is_ok());
 }
 
 #[test]
@@ -69,6 +71,7 @@ fn flag_validation_accepts_normal_flags() {
     assert!(MapFlags::validate(entry_flags::PRESENT).is_ok());
     assert!(MapFlags::validate(entry_flags::PRESENT | entry_flags::WRITABLE).is_ok());
     assert!(MapFlags::validate(entry_flags::PRESENT | entry_flags::USER_ACCESSIBLE).is_ok());
+    assert!(MapFlags::validate(entry_flags::PRESENT | entry_flags::WRITE_THROUGH | entry_flags::NO_CACHE | entry_flags::PAT).is_ok());
 }
 
 #[test]

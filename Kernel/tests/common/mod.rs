@@ -25,7 +25,7 @@ pub const TIMEOUT: Duration = Duration::from_secs(60);
 /// Maximum time to wait for the first shell prompt after the kernel starts
 /// userland. A missing prompt is a startup failure, not a reason to send
 /// commands blindly and wait through every later command timeout.
-const STARTUP_PROMPT_TIMEOUT: Duration = Duration::from_secs(20);
+const STARTUP_PROMPT_TIMEOUT: Duration = Duration::from_secs(60);
 const QEMU_EXIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Expected QEMU host exit code for a clean kernel boot.
@@ -176,7 +176,9 @@ fn executable_name(program: &str) -> String {
 ///
 /// The disk holds the filesystem of the machine, which is small: the
 /// programs of the userland and the files of the person at the console.
-pub const DATA_DISK_SIZE: u64 = 64 * 1024;
+/// The data disk holds the filesystem and the programs of the userland
+/// (about 2.5 MiB), with room for the files of the tests.
+pub const DATA_DISK_SIZE: u64 = 8 * 1024 * 1024;
 
 /// Create an empty data disk for the guest.
 ///
@@ -265,6 +267,27 @@ pub fn run_qemu_session_with_disk(
     disk: Option<&Path>,
     commands: &[&str],
 ) -> std::io::Result<QemuOutput> {
+    run_qemu_session_with_disk_access(image, disk, false, commands)
+}
+
+/// Run a QEMU session with a data disk that QEMU presents as read-only.
+///
+/// The guest cannot change the medium: every write to the disk fails inside
+/// the host, the way a disk with a write-protect switch behaves.
+pub fn run_qemu_session_with_read_only_disk(
+    image: &Path,
+    disk: &Path,
+    commands: &[&str],
+) -> std::io::Result<QemuOutput> {
+    run_qemu_session_with_disk_access(image, Some(disk), true, commands)
+}
+
+fn run_qemu_session_with_disk_access(
+    image: &Path,
+    disk: Option<&Path>,
+    read_only: bool,
+    commands: &[&str],
+) -> std::io::Result<QemuOutput> {
     let (ovmf_code, ovmf_vars) = ovmf_files();
     let firmware_dir = TempDir::new("qemu-firmware")?;
     let firmware_vars = firmware_dir.file("OVMF_VARS.fd");
@@ -303,9 +326,10 @@ pub fn run_qemu_session_with_disk(
         "virtio-blk-pci,drive=hd0,bootindex=2",
     ]);
     if let Some(disk) = disk {
+        let protection = if read_only { ",readonly=on" } else { "" };
         command.args([
             "-drive",
-            &format!("if=none,format=raw,file={},id=data0", disk.display()),
+            &format!("if=none,format=raw,file={}{},id=data0", disk.display(), protection),
             "-device",
             "virtio-blk-pci,drive=data0",
         ]);

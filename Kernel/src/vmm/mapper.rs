@@ -46,7 +46,7 @@ pub const TABLE_FLAGS: u64 = entry_flags::PRESENT | entry_flags::WRITABLE;
 pub const USER_TABLE_FLAGS: u64 = TABLE_FLAGS | entry_flags::USER_ACCESSIBLE;
 
 /// Maximum frames one mapper operation may track without using the heap.
-const MAX_TRACKED_FRAMES: usize = 16;
+const MAX_TRACKED_FRAMES: usize = 96;
 
 /// Error returned by mapping operations.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -93,11 +93,12 @@ impl MapFlags {
         self.0
     }
 
-    /// Validate flag combinations: reject contradictory or nonsensical flags.
-    pub fn validate(bits: u64) -> Result<(), MapError> {
-        if bits & entry_flags::HUGE_PAGE != 0 {
-            return Err(MapError::HugePageUnsupported);
-        }
+    /// Validate flags for a 4 KiB leaf entry.
+    ///
+    /// Bit 7 is PAT in a 4 KiB leaf entry, but HUGE_PAGE in a PD/PDPT
+    /// entry. Since `map_page_to` always creates a 4 KiB leaf, PAT must
+    /// remain available to callers that map uncached MMIO regions.
+    pub fn validate(_bits: u64) -> Result<(), MapError> {
         Ok(())
     }
 
@@ -617,6 +618,28 @@ impl<'a> Mapper<'a> {
 /// The function only changes the leaf entry of the active address space. The
 /// intermediate tables keep the permissions they have, which is enough for
 /// the user window: the kernel maps it with the user bit set on every level.
+/// Change the flags of `pages` pages that start at `virtual_addr` in the
+/// active address space. The change is all or nothing: when a page cannot be
+/// changed, the pages already changed are set back.
+pub fn update_flags_current_range(virtual_addr: u64, pages: usize, flags: u64) -> Result<(), MapError> {
+    let mut done = 0usize;
+    while done < pages {
+        let virt = virtual_addr + (done as u64) * PAGE_SIZE;
+        match update_flags_current(virt, flags) {
+            Ok(()) => done += 1,
+            Err(err) => {
+                // Put the pages back the way they were: read and execute.
+                for index in 0..done {
+                    let undo = virtual_addr + (index as u64) * PAGE_SIZE;
+                    let _ = update_flags_current(undo, crate::user::address::USER_CODE_FLAGS);
+                }
+                return Err(err);
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn update_flags_current(virtual_addr: u64, flags: u64) -> Result<(), MapError> {
     let offset = crate::vmm::physical_memory_offset();
     if offset == 0 {

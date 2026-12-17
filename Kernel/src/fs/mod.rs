@@ -64,13 +64,14 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+pub mod format;
 pub mod memfs;
 pub mod path;
 
 #[cfg(test)]
 mod tests;
 
-pub use memfs::MemFs;
+pub use memfs::{Medium, MemFs};
 pub use path::PathError;
 
 /// The errors a filesystem reports.
@@ -100,6 +101,14 @@ pub enum FsError {
     NotMounted,
     /// The operation is not supported by this filesystem.
     Unsupported,
+    /// The medium is not formatted: the kernel never formats it on its own.
+    NotFormatted,
+    /// The medium is damaged, or it does not hold a valid filesystem.
+    Corrupt,
+    /// The filesystem is mounted read-only.
+    ReadOnly,
+    /// The medium has no free space.
+    Full,
 }
 
 impl FsError {
@@ -118,6 +127,10 @@ impl FsError {
             FsError::InvalidArgument => "the arguments are not valid",
             FsError::NotMounted => "the filesystem is not mounted",
             FsError::Unsupported => "the operation is not supported",
+            FsError::NotFormatted => "the medium is not formatted",
+            FsError::Corrupt => "the medium is damaged",
+            FsError::ReadOnly => "the filesystem is read-only",
+            FsError::Full => "the medium is full",
         }
     }
 }
@@ -164,10 +177,13 @@ pub enum Owner {
 }
 
 impl Owner {
-    /// Whether the owner allows the given identity to use the object.
+    /// Whether the owner is the given identity. The system owner is the
+    /// owner of the machine (user 0): a file that the system owns is the
+    /// root's file. No other identity matches it, so a system-owned file
+    /// with the write bit is writable by the root only.
     pub const fn matches(&self, identity: &Identity) -> bool {
         match self {
-            Owner::System => true,
+            Owner::System => identity.uid == 0,
             Owner::User(uid) => *uid == identity.uid,
             Owner::UserGroup { uid, .. } => *uid == identity.uid,
         }
@@ -188,6 +204,14 @@ impl Identity {
     pub const fn system() -> Self {
         Identity { uid: 0, gid: 0 }
     }
+
+    /// The largest user identifier that the filesystem accepts.
+    pub const MAX_ID: u64 = u32::MAX as u64;
+
+    /// Whether the identifiers are in the range that the filesystem stores.
+    pub const fn is_valid(&self) -> bool {
+        self.uid <= Self::MAX_ID && self.gid <= Self::MAX_ID
+    }
 }
 
 /// What a caller wants to do with an object.
@@ -202,6 +226,10 @@ pub enum Access {
 }
 
 /// The permissions of an object.
+///
+/// The read, write and execute bits apply to the owner. Separate world bits
+/// grant only the explicitly selected operations to non-owners. Group bits
+/// are not currently modeled. System-owned objects are owned by UID 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Permissions {
     /// The owner of the object.
@@ -212,89 +240,82 @@ pub struct Permissions {
     pub write: bool,
     /// The object may be executed.
     pub execute: bool,
+    /// A non-owner may read the object.
+    pub world_read: bool,
+    /// A non-owner may write the object.
+    pub world_write: bool,
+    /// A non-owner may execute or traverse the object.
+    pub world_execute: bool,
 }
 
 impl Permissions {
+    /// Build a permission set (the owner is `System`).
+    pub const fn new(read: bool, write: bool, execute: bool, world_read: bool, world_write: bool, world_execute: bool) -> Self {
+        Permissions { owner: Owner::System, read, write, execute, world_read, world_write, world_execute }
+    }
+
     /// The permissions of a file that everybody may read.
     pub const fn public_read() -> Self {
-        Permissions {
-            owner: Owner::System,
-            read: true,
-            write: false,
-            execute: false,
-        }
+        Permissions::new(true, false, false, true, false, false)
     }
 
     /// The permissions of a file that everybody may read and execute.
     pub const fn public_execute() -> Self {
-        Permissions {
-            owner: Owner::System,
-            read: true,
-            write: false,
-            execute: true,
-        }
+        Permissions::new(true, false, true, true, false, true)
     }
 
-    /// The permissions of a program everybody may read and run.
+    /// The permissions of a program everybody may read and run, and only
+    /// the system may change.
     pub const fn program() -> Self {
-        Permissions {
-            owner: Owner::System,
-            read: true,
-            write: true,
-            execute: true,
-        }
+        Permissions::new(true, true, true, true, false, true)
     }
 
     /// The permissions of a file that only the system may change.
     pub const fn system_write() -> Self {
-        Permissions {
-            owner: Owner::System,
-            read: true,
-            write: true,
-            execute: false,
-        }
+        Permissions::new(true, true, false, true, false, false)
     }
 
     /// The permissions of a file that only the owner may change.
     pub const fn owner_only() -> Self {
-        Permissions {
-            owner: Owner::User(1000),
-            read: true,
-            write: true,
-            execute: false,
-        }
+        Permissions { owner: Owner::User(1000), read: true, write: true, execute: false, world_read: false, world_write: false, world_execute: false }
     }
 
     /// The permissions of a root-owned system file.
     pub const fn root_only() -> Self {
-        Permissions {
-            owner: Owner::User(0),
-            read: true,
-            write: true,
-            execute: false,
-        }
+        Permissions { owner: Owner::User(0), read: true, write: true, execute: false, world_read: false, world_write: false, world_execute: false }
     }
 
-    /// The permissions of a directory: everybody may list, enter, and create
-    /// entries in it.
+    /// The permissions of a directory that everybody may list, enter and
+    /// create entries in.
     pub const fn directory() -> Self {
-        Permissions {
-            owner: Owner::System,
-            read: true,
-            write: true,
-            execute: true,
-        }
+        Permissions::new(true, true, true, true, true, true)
+    }
+
+    /// The permissions of a directory that only the system may list, enter
+    /// and change.
+    pub const fn private_directory() -> Self {
+        Permissions::new(true, true, true, false, false, false)
+    }
+
+    /// A system directory everyone may traverse and list, but only root may
+    /// change.
+    pub const fn system_directory() -> Self {
+        Permissions::new(true, true, true, true, false, true)
     }
 
     /// Whether the identity may perform the access.
     pub const fn allows(&self, identity: &Identity, access: Access) -> bool {
-        if !self.owner.matches(identity) {
-            return false;
+        if self.owner.matches(identity) {
+            return match access {
+                Access::Read => self.read,
+                Access::Write => self.write,
+                Access::Execute => self.execute,
+            };
         }
         match access {
-            Access::Read => self.read,
-            Access::Write => self.write,
-            Access::Execute => self.execute,
+            Access::Read => self.world_read,
+            Access::Write => self.world_write,
+            Access::Execute => self.world_execute,
         }
     }
 }
@@ -310,6 +331,8 @@ pub struct FileMetadata {
     pub owner: Owner,
     /// The permissions of the object.
     pub permissions: Permissions,
+    /// The timestamps of the object.
+    pub timestamps: memfs::Timestamps,
 }
 
 /// An entry of a directory.
@@ -334,6 +357,10 @@ pub struct OpenFlags {
     pub truncate: bool,
     /// The file may be executed.
     pub execute: bool,
+    /// Every write goes to the end of the file.
+    pub append: bool,
+    /// The open fails when the file exists already.
+    pub exclusive: bool,
 }
 
 impl OpenFlags {
@@ -345,6 +372,8 @@ impl OpenFlags {
             create: false,
             truncate: false,
             execute: false,
+            append: false,
+            exclusive: false,
         }
     }
 
@@ -356,6 +385,8 @@ impl OpenFlags {
             create: false,
             truncate: false,
             execute: false,
+            append: false,
+            exclusive: false,
         }
     }
 
@@ -367,6 +398,8 @@ impl OpenFlags {
             create: false,
             truncate: false,
             execute: false,
+            append: false,
+            exclusive: false,
         }
     }
 
@@ -379,6 +412,8 @@ impl OpenFlags {
             create: true,
             truncate: false,
             execute: false,
+            append: false,
+            exclusive: false,
         }
     }
 
@@ -390,6 +425,8 @@ impl OpenFlags {
             create: true,
             truncate: false,
             execute: false,
+            append: false,
+            exclusive: false,
         }
     }
 
@@ -401,6 +438,8 @@ impl OpenFlags {
             create: true,
             truncate: true,
             execute: false,
+            append: false,
+            exclusive: false,
         }
     }
 
@@ -508,6 +547,21 @@ pub trait FileSystem {
 
     /// Change the permissions of an object.
     fn set_permissions(&mut self, path: &str, permissions: Permissions) -> Result<(), FsError>;
+
+    /// Rename an object, or move it to another directory.
+    ///
+    /// An existing file at the destination is replaced; an existing empty
+    /// directory is replaced by a directory. A directory cannot be moved
+    /// into itself.
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), FsError>;
+
+    /// Change the owner of an object.
+    fn set_owner(&mut self, path: &str, uid: u32, gid: u32) -> Result<(), FsError>;
+
+    /// Change the size of an open file.
+    ///
+    /// A file that grows is filled with zero bytes.
+    fn truncate(&mut self, handle: FileHandle, size: u64) -> Result<(), FsError>;
 
     /// Whether an object exists.
     fn exists(&mut self, path: &str) -> bool;

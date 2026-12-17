@@ -1,0 +1,20 @@
+[package]
+name = "userland"
+version = "0.1.0"
+edition = "2024"
+description = "Elvaris native user programs (no_std, x86-64)"
+
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = false
+codegen-units = 1
+strip = true
+debug = false
