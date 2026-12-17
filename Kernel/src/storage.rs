@@ -26,7 +26,7 @@ use alloc::boxed::Box;
 use spin::Mutex;
 
 use crate::block::{BLOCK_SIZE, BlockDevice};
-use crate::fs::{FileSystem, FsError, MemFs, Medium, Permissions};
+use crate::fs::{FileSystem, FileType, FsError, Identity, MemFs, Medium, Permissions};
 use crate::vmm::mapper::Mapper;
 
 /// The filesystem of the machine.
@@ -90,6 +90,19 @@ pub fn initialize(mapper: &mut Mapper) -> Result<(), FsError> {
                     report_mount(&candidate);
                     if candidate.read_dir("/").map(|entries| entries.is_empty()).unwrap_or(false) {
                         install_system(&mut candidate)?;
+                    } else if let Err(error) = harden_existing_system(&mut candidate) {
+                        // Do not expose an old or partially hardened tree to
+                        // user programs. Preserve the disk and use a fresh
+                        // in-memory system rather than formatting it.
+                        unsafe {
+                            crate::serial::write_str(
+                                "Elvaris kernel: storage: system permission repair failed: ",
+                            );
+                            crate::serial::write_str(error.description());
+                            crate::serial::write_newline();
+                        }
+                        *DATA_DEVICE.lock() = Some(candidate.into_device());
+                        return finish_in_memory();
                     }
                     *FILESYSTEM.lock() = Some(candidate);
                     unsafe {
@@ -244,7 +257,14 @@ fn report_mount(fs: &MemFs) {
 /// them to the medium of the filesystem.
 fn install_system(fs: &mut MemFs) -> Result<(), FsError> {
     for directory in DIRECTORIES {
-        fs.create_dir(directory, Permissions::directory())?;
+        // `/tmp` is writable by every identity. System directories are
+        // readable and traversable by users but writable only by root.
+        let permissions = if directory == "/tmp" {
+            Permissions::directory()
+        } else {
+            Permissions::system_directory()
+        };
+        fs.create_dir(directory, permissions)?;
     }
     crate::user::programs::install(fs)?;
     fs.create_file("/etc/services", Permissions::system_write())?;
@@ -253,6 +273,39 @@ fn install_system(fs: &mut MemFs) -> Result<(), FsError> {
     fs.close(handle)?;
     fs.sync()?;
     Ok(())
+}
+
+/// Repair system ownership and permissions on an existing filesystem without
+/// replacing file contents or the installed service policy.
+fn harden_existing_system(fs: &mut MemFs) -> Result<(), FsError> {
+    fs.set_identity(Identity::system());
+    for (path, permissions) in [
+        ("/", Permissions::system_directory()),
+        ("/bin", Permissions::system_directory()),
+        ("/dev", Permissions::system_directory()),
+        ("/etc", Permissions::system_directory()),
+        ("/tmp", Permissions::directory()),
+    ] {
+        if fs.exists(path) {
+            fs.set_owner(path, 0, 0)?;
+            fs.set_permissions(path, permissions)?;
+        }
+    }
+
+    if fs.exists("/bin") {
+        for entry in fs.read_dir("/bin")? {
+            if entry.file_type == FileType::File {
+                let path = alloc::format!("/bin/{}", entry.name);
+                fs.set_owner(&path, 0, 0)?;
+                fs.set_permissions(&path, Permissions::program())?;
+            }
+        }
+    }
+    if fs.exists("/etc/services") {
+        fs.set_owner("/etc/services", 0, 0)?;
+        fs.set_permissions("/etc/services", Permissions::system_write())?;
+    }
+    fs.sync()
 }
 
 /// Run a function with the filesystem of the machine.

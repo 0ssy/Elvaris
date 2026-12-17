@@ -315,7 +315,7 @@ impl MemFs {
     pub fn with_device(device: Box<dyn BlockDevice>) -> Self {
         MemFs {
             device,
-            root: Node::new_directory(Permissions::directory(), 0),
+            root: Node::new_directory(Permissions::system_directory(), 0),
             handles: vec![None; MAX_OPEN_HANDLES],
             descriptions: vec![None; MAX_OPEN_HANDLES],
             mounted: false,
@@ -982,6 +982,9 @@ impl FileSystem for MemFs {
                         read: true,
                         write: true,
                         execute: flags.execute,
+                        world_read: false,
+                        world_write: false,
+                        world_execute: false,
                     },
                     now,
                 ),
@@ -1237,8 +1240,11 @@ impl FileSystem for MemFs {
             // may change its permissions.
             return Err(FsError::PermissionDenied);
         }
+        // The bits change; the owner stays. Only `chown` changes the owner.
+        let mut updated = permissions;
+        updated.owner = current;
         let node = self.find_mut(&path).ok_or(FsError::NotFound)?;
-        *node.permissions_mut() = permissions;
+        *node.permissions_mut() = updated;
         node.timestamps_mut().modified = now;
         Ok(())
     }
@@ -1459,7 +1465,10 @@ fn inode_of(node: &Node, parent: u32, _now: u64) -> Inode {
     inode.accessed = timestamps.accessed;
     inode.kind = kind;
     inode.system = system;
-    inode.permission_bits = format::permission_bits(permissions.read, permissions.write, permissions.execute);
+    inode.permission_bits = format::permission_bits(
+        permissions.read, permissions.write, permissions.execute,
+        permissions.world_read, permissions.world_write, permissions.world_execute,
+    );
     inode.links = 1;
     inode.parent = parent;
     inode
@@ -1467,12 +1476,16 @@ fn inode_of(node: &Node, parent: u32, _now: u64) -> Inode {
 
 /// The permissions of an inode.
 fn permissions_of(inode: &Inode) -> Permissions {
-    let (read, write, execute) = format::permission_flags(inode.permission_bits);
+    let (read, write, execute, world_read, world_write, world_execute) =
+        format::permission_flags(inode.permission_bits);
     Permissions {
         owner: owner_from_ids(inode.uid, inode.gid, inode.system),
         read,
         write,
         execute,
+        world_read,
+        world_write,
+        world_execute,
     }
 }
 

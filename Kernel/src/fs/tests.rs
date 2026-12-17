@@ -533,6 +533,9 @@ fn a_file_of_another_user_cannot_be_used() {
             read: true,
             write: true,
             execute: false,
+            world_read: false,
+            world_write: false,
+            world_execute: false,
         },
     )
     .expect("the file is created");
@@ -1034,6 +1037,7 @@ fn the_owner_and_the_permissions_persist() {
     let permissions = metadata.permissions;
     assert_eq!(permissions.owner, Owner::UserGroup { uid: 1000, gid: 2000 });
     assert!(permissions.read && !permissions.write && permissions.execute);
+    assert!(permissions.world_read && !permissions.world_write && permissions.world_execute);
 }
 
 #[test]

@@ -436,6 +436,9 @@ pub fn set_fd(
 
 /// Change the identity of a process. Only the owner of the machine may do it.
 pub fn set_identity(pid: ProcessId, uid: u64, gid: u64) -> bool {
+    if uid > u32::MAX as u64 || gid > u32::MAX as u64 {
+        return false;
+    }
     let mut table = TABLE.lock();
     let Some(process) = table.get_mut(pid) else {
         return false;
@@ -1445,6 +1448,17 @@ mod tests {
 
     fn register(name: &str, parent: Option<ProcessId>, entry: u64) -> ProcessId {
         super::register(name, parent, entry).expect("test process registration")
+    }
+
+    #[test]
+    fn an_unrepresentable_identity_is_rejected_without_partial_update() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        clear_scheduler();
+        let pid = register("identity", None, 0x1234);
+        assert!(set_identity(pid, 17, 19));
+        assert!(!set_identity(pid, 23, u32::MAX as u64 + 1));
+        let process = inspect(pid).expect("the process remains registered");
+        assert_eq!((process.uid, process.gid), (17, 19));
     }
 
     #[test]

@@ -744,24 +744,44 @@ fn record_checksum(bytes: &[u8]) -> u32 {
 // Permissions
 // ---------------------------------------------------------------------------
 
-/// Encode permission bits from the permission flags.
-pub const fn permission_bits(read: bool, write: bool, execute: bool) -> u16 {
-    let mut bits = 0u16;
+/// Encode owner permission bits (6 to 8) and world permission bits (0 to 2).
+/// Group bits are not currently modeled.
+pub const fn permission_bits(
+    read: bool, write: bool, execute: bool,
+    world_read: bool, world_write: bool, world_execute: bool,
+) -> u16 {
+    let mut owner = 0u16;
     if read {
-        bits |= 0o444;
+        owner |= 0o400;
     }
     if write {
-        bits |= 0o222;
+        owner |= 0o200;
     }
     if execute {
-        bits |= 0o111;
+        owner |= 0o100;
     }
-    bits
+    let mut world = 0u16;
+    if world_read { world |= 0o4; }
+    if world_write { world |= 0o2; }
+    if world_execute { world |= 0o1; }
+    if world != 0 {
+        owner |= world;
+    }
+    owner
 }
 
-/// The three flags of permission bits.
-pub const fn permission_flags(bits: u16) -> (bool, bool, bool) {
-    (bits & 0o444 != 0, bits & 0o222 != 0, bits & 0o111 != 0)
+/// Decode the owner and world permission bits. Group bits are ignored.
+pub const fn permission_flags(bits: u16) -> (bool, bool, bool, bool, bool, bool) {
+    let owner = (bits >> 6) & 0o7;
+    let world = bits & 0o7;
+    (
+        owner & 0o4 != 0,
+        owner & 0o2 != 0,
+        owner & 0o1 != 0,
+        world & 0o4 != 0,
+        world & 0o2 != 0,
+        world & 0o1 != 0,
+    )
 }
 
 // ---------------------------------------------------------------------------
