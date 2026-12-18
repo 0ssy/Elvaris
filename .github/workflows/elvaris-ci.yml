@@ -60,5 +60,8 @@ jobs:
       - name: Build Elvaris UEFI image
         run: cargo build -p os
 
+      - name: Run graphics unit tests
+        run: cargo test -p kernel --lib --features graphics -- --test-threads=1
+
       - name: Run all workspace tests, including QEMU tests
         run: cargo test --workspace -- --test-threads=1
