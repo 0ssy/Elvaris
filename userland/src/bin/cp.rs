@@ -6,7 +6,7 @@
 #![no_main]
 
 use userland::commands::{EXIT_USAGE, expect_count};
-use userland::{PathText, eprintln, errno, flags, normalize, stat};
+use userland::{eprintln, errno, flags, normalize, stat};
 
 fn user_main(arguments: &[&str]) -> i32 {
     if expect_count(arguments, 2).is_err() {
@@ -16,14 +16,16 @@ fn user_main(arguments: &[&str]) -> i32 {
     let result = (|| -> Result<(), u64> {
         let source = normalize(arguments[0])?;
         let mut destination = normalize(arguments[1])?;
-        let metadata = stat(destination.as_str())?;
-        if metadata.is_directory() {
-            let name = userland::base_name(source.as_str());
-            destination = PathText::from(destination.as_str());
-            if !destination.as_str().ends_with('/') {
-                destination.push("/");
+        match stat(destination.as_str()) {
+            Ok(metadata) if metadata.is_directory() => {
+                let name = userland::base_name(source.as_str());
+                if !destination.as_str().ends_with('/') {
+                    destination.push("/");
+                }
+                destination.push(name);
             }
-            destination.push(name);
+            Ok(_) | Err(errno::NOT_FOUND) => {}
+            Err(error) => return Err(error),
         }
         let from = userland::open(source.as_str(), flags::READ)?;
         let to = match userland::open(
