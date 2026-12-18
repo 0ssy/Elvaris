@@ -402,10 +402,12 @@ mod tests {
     use super::*;
 
     fn framebuffer_from_bytes(bytes: Vec<u8>, info: FrameBufferInfo) -> Framebuffer {
-        let leaked: &'static mut [u8] = Box::leak(bytes.into_boxed_slice());
-        // SAFETY: the test leaks the allocation for the framebuffer's
-        // required static lifetime and gives it a unique mutable owner.
-        let raw = unsafe { FrameBuffer::new(leaked.as_mut_ptr() as u64, info) };
+        let allocation = Box::into_raw(bytes.into_boxed_slice());
+        let buffer_start = allocation as *mut u8 as u64;
+        // SAFETY: the allocation is intentionally leaked for the framebuffer's
+        // required static lifetime. No Rust reference to its bytes is retained;
+        // Framebuffer::into_buffer creates the sole mutable slice owner.
+        let raw = unsafe { FrameBuffer::new(buffer_start, info) };
         Framebuffer::new(raw).expect("valid test framebuffer")
     }
 
@@ -458,9 +460,11 @@ mod tests {
         let info = test_info(1, 1, 4, 4, BootPixelFormat::Unknown {
             red_position: 0, green_position: 8, blue_position: 16,
         });
-        let leaked: &'static mut [u8] = Box::leak(vec![0; 4].into_boxed_slice());
-        // SAFETY: the test buffer is leaked and uniquely borrowed.
-        let raw = unsafe { FrameBuffer::new(leaked.as_mut_ptr() as u64, info) };
+        let allocation = Box::into_raw(vec![0; 4].into_boxed_slice());
+        let buffer_start = allocation as *mut u8 as u64;
+        // SAFETY: the allocation is intentionally leaked; no Rust reference to
+        // its bytes is retained while the API validates the supplied metadata.
+        let raw = unsafe { FrameBuffer::new(buffer_start, info) };
         assert_eq!(Framebuffer::new(raw).err(), Some(GraphicsError::InvalidPixelFormat));
         let mut fb = framebuffer_from_bytes(vec![0; 3], test_info(1, 1, 1, 3, BootPixelFormat::Rgb));
         assert_eq!(fb.set_pixel(1, 0, 0xffffff), Err(GraphicsError::OutOfBounds));
@@ -495,10 +499,11 @@ mod tests {
     #[test]
     fn malformed_stride_is_rejected_before_buffer_access() {
         let info = test_info(2, 2, 0, 3, BootPixelFormat::Rgb);
-        let leaked: &'static mut [u8] = Box::leak(vec![0; 8].into_boxed_slice());
-        // SAFETY: the test buffer is leaked and uniquely borrowed; invalid
-        // metadata must be rejected before it can be converted to a slice.
-        let raw = unsafe { FrameBuffer::new(leaked.as_mut_ptr() as u64, info) };
+        let allocation = Box::into_raw(vec![0; 8].into_boxed_slice());
+        let buffer_start = allocation as *mut u8 as u64;
+        // SAFETY: the allocation is intentionally leaked, and invalid
+        // metadata must be rejected before a slice is created from the pointer.
+        let raw = unsafe { FrameBuffer::new(buffer_start, info) };
         assert_eq!(Framebuffer::new(raw).err(), Some(GraphicsError::InvalidStride));
     }
 
