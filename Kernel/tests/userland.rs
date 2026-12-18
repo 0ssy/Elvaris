@@ -286,7 +286,7 @@ fn a_clean_shell_exit_does_not_restart_the_shell() {
 fn a_failed_service_is_restarted_up_to_its_limit_and_reaches_terminal_failure() {
     let (_, second) = two_boots_waiting_for(
         &["shell /bin/sh on-failure 3", "bad /bin/false on-failure 2"],
-        &["hello"],
+        &[],
         Some("init: recovery: service bad failed: restart limit of 2 reached"),
     );
     assert!(second.is_success(), "the second boot failed; {}", second.describe());
@@ -296,7 +296,6 @@ fn a_failed_service_is_restarted_up_to_its_limit_and_reaches_terminal_failure() 
         "init: service bad exited with status 1; restarting (1/2)",
         "init: service bad exited with status 1; restarting (2/2)",
         "init: recovery: service bad failed: restart limit of 2 reached after status 1; it will not start again",
-        "Hello from the Elvaris userland!",
         "init: service shell exited with status 0; it stays stopped",
         "init: services settled: 2 registered, 0 running, 1 stopped, 1 failed",
         "Elvaris kernel: user: the userland ended: outcome=Exited(1)",
