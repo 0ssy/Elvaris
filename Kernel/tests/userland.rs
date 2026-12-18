@@ -102,9 +102,10 @@ fn the_shell_answers_the_built_in_commands() {
 
     let output = run_qemu_session(image.as_path(), COMMANDS).expect("failed to launch QEMU");
 
-    // The answer of `pwd` is the root of the filesystem.
+    // Kernel diagnostics share the serial stream with the shell, so they may
+    // appear between the prompt and the built-in command's output.
     assert!(
-        output.stdout.contains("sh> pwd/"),
+        output.stdout.lines().any(|line| line.trim() == "/"),
         "the shell did not answer pwd with the root; {}",
         output.describe()
     );
