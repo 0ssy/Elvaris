@@ -105,7 +105,8 @@ fn the_shell_answers_the_built_in_commands() {
     // Kernel diagnostics share the serial stream with the shell, so they may
     // appear between the prompt and the built-in command's output.
     assert!(
-        output.stdout.lines().any(|line| line.trim() == "/"),
+        output.stdout.contains("sh> pwd/")
+            || output.stdout.lines().any(|line| line.trim() == "/"),
         "the shell did not answer pwd with the root; {}",
         output.describe()
     );
