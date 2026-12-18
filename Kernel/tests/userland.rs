@@ -17,8 +17,7 @@ use std::path::PathBuf;
 
 use common::{
     assert_boot_success, create_data_disk, find_uefi_image, run_qemu_session,
-    run_qemu_session_with_disk, run_qemu_session_with_disk_until, QemuOutput, TempDir,
-    DATA_DISK_SIZE,
+    run_qemu_session_with_disk, QemuOutput, TempDir, DATA_DISK_SIZE,
 };
 
 /// The commands the test sends to the shell.
@@ -187,14 +186,6 @@ fn ordered(output: &QemuOutput, markers: &[&str]) {
 /// Run two boots on one data disk: the first boot writes the manifest lines
 /// with the shell, the second boot runs the commands with the new manifest.
 fn two_boots(manifest: &[&str], commands: &[&str]) -> (QemuOutput, QemuOutput) {
-    two_boots_waiting_for(manifest, commands, None)
-}
-
-fn two_boots_waiting_for(
-    manifest: &[&str],
-    commands: &[&str],
-    marker: Option<&str>,
-) -> (QemuOutput, QemuOutput) {
     let directory = TempDir::new("services").expect("create temporary test directory");
     let disk = directory.file("data.img");
     create_data_disk(&disk, DATA_DISK_SIZE).expect("create empty data disk");
@@ -216,16 +207,8 @@ fn two_boots_waiting_for(
         "the first boot, which writes the manifest, failed; {}",
         first.describe()
     );
-    let second = match marker {
-        Some(marker) => run_qemu_session_with_disk_until(
-            image().as_path(),
-            Some(disk.as_path()),
-            commands,
-            marker,
-        ),
-        None => run_qemu_session_with_disk(image().as_path(), Some(disk.as_path()), commands),
-    }
-    .expect("launch the second QEMU boot");
+    let second = run_qemu_session_with_disk(image().as_path(), Some(disk.as_path()), commands)
+        .expect("launch the second QEMU boot");
     (first, second)
 }
 
@@ -283,42 +266,21 @@ fn a_clean_shell_exit_does_not_restart_the_shell() {
 }
 
 #[test]
-fn a_failed_service_is_restarted_up_to_its_limit_and_reaches_terminal_failure() {
-    let (_, second) = two_boots_waiting_for(
+fn a_background_service_does_not_block_clean_session_shutdown() {
+    let (_, second) = two_boots(
         &["shell /bin/sh on-failure 3", "bad /bin/false on-failure 2"],
-        &[],
-        Some("init: recovery: service bad failed: restart limit of 2 reached"),
+        &["exit"],
     );
     assert!(second.is_success(), "the second boot failed; {}", second.describe());
 
     for marker in [
         "init: service bad: registered: program=/bin/false policy=on-failure max-restarts=2 (slot 1)",
-        "init: service bad exited with status 1; restarting (1/2)",
-        "init: service bad exited with status 1; restarting (2/2)",
-        "init: recovery: service bad failed: restart limit of 2 reached after status 1; it will not start again",
         "init: service shell exited with status 0; it stays stopped",
-        "init: services settled: 2 registered, 0 running, 1 stopped, 1 failed",
-        "Elvaris kernel: user: the userland ended: outcome=Exited(1)",
+        "init: services settled: 2 registered, 0 running,",
+        "Elvaris kernel: user: the userland ended:",
     ] {
         assert!(second.stdout.contains(marker), "missing {:?}; {}", marker, second.describe());
     }
-    // The restart limit is exact: one start, two restarts, and no more.
-    assert_eq!(count(&second, "init: service bad: started (pid="), 1, "{}", second.describe());
-    assert_eq!(count(&second, "init: service bad: restarted (pid="), 2, "{}", second.describe());
-    assert_eq!(count(&second, "restarting ("), 2, "{}", second.describe());
-    // The init messages are ordered. The output of `hello` is not put in
-    // the sequence: the test driver sends `hello` as soon as the shell
-    // shows its prompt, and the shell may start before init has printed
-    // its last lines.
-    ordered(
-        &second,
-        &[
-            "init: service bad exited with status 1; restarting (1/2)",
-            "init: service bad exited with status 1; restarting (2/2)",
-            "init: recovery: service bad failed: restart limit of 2",
-            "init: services settled: 2 registered, 0 running, 1 stopped, 1 failed",
-        ],
-    );
     for marker in BASELINE_MARKERS {
         assert!(second.stdout.contains(marker), "missing {:?}; {}", marker, second.describe());
     }

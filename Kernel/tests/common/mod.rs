@@ -254,18 +254,7 @@ pub fn run_qemu(image: &Path) -> std::io::Result<QemuOutput> {
 /// one. The shell is told to stop at the end, so that the machine ends the
 /// boot on its own and QEMU reports the exit code of the guest.
 pub fn run_qemu_session(image: &Path, commands: &[&str]) -> std::io::Result<QemuOutput> {
-    run_qemu_session_with_disk_access(image, None, false, commands, None)
-}
-
-/// Run a QEMU shell session and keep it open until a serial marker appears.
-/// This is useful when a background service must finish before the session
-/// service is asked to exit.
-pub fn run_qemu_session_until(
-    image: &Path,
-    commands: &[&str],
-    marker: &str,
-) -> std::io::Result<QemuOutput> {
-    run_qemu_session_with_disk_access(image, None, false, commands, Some(marker))
+    run_qemu_session_with_disk_access(image, None, false, commands)
 }
 
 /// Launch QEMU with a data disk, `drive` the shell of the guest, and capture
@@ -278,17 +267,7 @@ pub fn run_qemu_session_with_disk(
     disk: Option<&Path>,
     commands: &[&str],
 ) -> std::io::Result<QemuOutput> {
-    run_qemu_session_with_disk_access(image, disk, false, commands, None)
-}
-
-/// Run a disk-backed QEMU shell session until a serial marker appears.
-pub fn run_qemu_session_with_disk_until(
-    image: &Path,
-    disk: Option<&Path>,
-    commands: &[&str],
-    marker: &str,
-) -> std::io::Result<QemuOutput> {
-    run_qemu_session_with_disk_access(image, disk, false, commands, Some(marker))
+    run_qemu_session_with_disk_access(image, disk, false, commands)
 }
 
 /// Run a QEMU session with a data disk that QEMU presents as read-only.
@@ -300,7 +279,7 @@ pub fn run_qemu_session_with_read_only_disk(
     disk: &Path,
     commands: &[&str],
 ) -> std::io::Result<QemuOutput> {
-    run_qemu_session_with_disk_access(image, Some(disk), true, commands, None)
+    run_qemu_session_with_disk_access(image, Some(disk), true, commands)
 }
 
 fn run_qemu_session_with_disk_access(
@@ -308,7 +287,6 @@ fn run_qemu_session_with_disk_access(
     disk: Option<&Path>,
     read_only: bool,
     commands: &[&str],
-    marker: Option<&str>,
 ) -> std::io::Result<QemuOutput> {
     let (ovmf_code, ovmf_vars) = ovmf_files();
     let firmware_dir = TempDir::new("qemu-firmware")?;
@@ -414,18 +392,6 @@ fn run_qemu_session_with_disk_access(
         writeln!(console, "{command}")?;
         console.flush()?;
         prompts = wait_for_prompt(&mut console, &mut serial, prompts, &mut child, TIMEOUT);
-    }
-
-    if let Some(marker) = marker {
-        let start = Instant::now();
-        while !serial.contains(marker)
-            && child.try_wait().ok().flatten().is_none()
-            && start.elapsed() < TIMEOUT
-        {
-            drain(&mut console, &mut serial);
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        drain(&mut console, &mut serial);
     }
 
     // The shell stops, and with it the machine.
