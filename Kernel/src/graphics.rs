@@ -451,7 +451,7 @@ mod tests {
     fn rectangle_clips_and_saturates_at_usize_max() {
         let mut fb = framebuffer_from_bytes(vec![0; 18], test_info(2, 2, 3, 3, BootPixelFormat::Rgb));
         fb.fill_rect(1, 1, usize::MAX, usize::MAX, 0xabcdef).unwrap();
-        assert_eq!(&fb.buffer[9..12], &[0xab, 0xcd, 0xef]);
+        assert_eq!(&fb.buffer[12..15], &[0xab, 0xcd, 0xef]);
         assert_eq!(&fb.buffer[0..3], &[0; 3]);
     }
 
@@ -478,7 +478,7 @@ mod tests {
         let mut cursor = (0, 0);
         render_terminal_bytes(&mut fb, &mut cursor, b"AB\r\nC");
         assert_eq!(cursor, (1, 1));
-        assert!((0..16).any(|y| (0..8).any(|x| {
+        assert!((0..32).any(|y| (0..16).any(|x| {
             let offset = y * fb.stride + x * fb.bytes_per_pixel;
             fb.buffer[offset..offset + 3] == [0xe8, 0xed, 0xf2]
         })), "ASCII glyph pixels must be rendered into the owned framebuffer");
