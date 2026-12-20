@@ -254,7 +254,7 @@ pub fn run_qemu(image: &Path) -> std::io::Result<QemuOutput> {
 /// one. The shell is told to stop at the end, so that the machine ends the
 /// boot on its own and QEMU reports the exit code of the guest.
 pub fn run_qemu_session(image: &Path, commands: &[&str]) -> std::io::Result<QemuOutput> {
-    run_qemu_session_with_disk(image, None, commands)
+    run_qemu_session_with_disk_access(image, None, false, commands)
 }
 
 /// Launch QEMU with a data disk, `drive` the shell of the guest, and capture

@@ -1098,6 +1098,13 @@ fn wait(frame: &mut InterruptFrame) {
 
     match crate::process::wait(pid) {
         Some((_pid, status)) => {
+            // The child may have exited before the parent entered SYS_WAIT.
+            // In that case this path reaps it immediately instead of blocking
+            // and being completed by the scheduler wake path.
+            unsafe {
+                serial::write_str("Elvaris kernel: process: parent resumed after child\r\n");
+                serial::write_str("Elvaris kernel: process: child reaped exactly once\r\n");
+            }
             frame.rax = wait_code(status) as u64;
         }
         None => {

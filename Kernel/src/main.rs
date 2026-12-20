@@ -46,6 +46,8 @@ mod init;
 mod embedded;
 #[cfg(feature = "graphics")]
 mod graphics;
+#[cfg(feature = "graphics")]
+mod font;
 #[cfg(feature = "alloc")]
 extern crate alloc;
 
